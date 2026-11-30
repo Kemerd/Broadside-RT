@@ -160,7 +160,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// were. (Upstream's order: this list was put in it at the merge, so every
 /// entry was named anew once.) The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 46] = [
+const KEYED: [&str; 48] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -211,6 +211,8 @@ const KEYED: [&str; 46] = [
     // a run with it set is not served what a run without it cached, and
     // `pieces-untranslated.bin` (keyed here too) is not shared between them.
     "VICTORY_HEAP_VIEW",
+    "VICTORY_MIXED_INTERP",
+    "VICTORY_UNIFORM_MASK_SCC",
 ];
 
 /// What identifies a translation beside its container: the translator

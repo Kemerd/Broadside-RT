@@ -72,6 +72,24 @@ pub(crate) fn from_card(carded: bool, in_place: bool, gpu: u64) -> bool {
 /// read from the copy on the card, their bytes.
 static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+pub(crate) fn census() -> bool {
+    crate::asked_for!("VICTORY_PORT_CBV_CENSUS")
+}
+
+static HARDWARE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Counts strictly bounded CBVs that could use the primary slot on a heap without raw twins.
+pub(crate) fn count_hardware(gpu: u64, size: u32, room: u64) {
+    HARDWARE[0].fetch_add(1, Relaxed);
+    if gpu.is_multiple_of(256) {
+        HARDWARE[1].fetch_add(1, Relaxed);
+        let bytes = size.min(65536);
+        if bytes > 0 && bytes.is_multiple_of(256) && u64::from(bytes) <= room {
+            HARDWARE[2].fetch_add(1, Relaxed);
+        }
+    }
+}
+
 /// A table's constant buffer of `size` bytes was given in place.
 pub(crate) fn in_place(size: u32) {
     STATS[0].fetch_add(1, Relaxed);
@@ -104,6 +122,10 @@ pub(crate) fn raw_ok(gpu: u64) -> bool {
 
 /// For the frame-rate line.
 pub(crate) fn log(frames: f64) {
+    if census() {
+        let [all, aligned, exact] = HARDWARE.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames.max(1.0));
+        tracing::info!(all, aligned, exact, "primary hardware CBV census per frame");
+    }
     if !on() {
         return;
     }

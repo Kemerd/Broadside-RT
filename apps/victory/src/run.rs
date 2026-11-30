@@ -83,7 +83,14 @@ fn damaged_archives(title_dir: &Path) -> Vec<std::path::PathBuf> {
         .filter(|p| is_rpf(p) && p.is_file())
         .filter(|p| {
             let mut magic = [0; 4];
-            !std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut magic)).is_ok_and(|()| magic == *b"9FPR")
+            if std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut magic)).is_err() {
+                return true;
+            }
+            // macOS stores metadata beside the archive using the same extension.
+            let sidecar = magic == 0x0005_1607_u32.to_be_bytes()
+                && p.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("._"))
+                    .is_some_and(|name| p.with_file_name(name).is_file());
+            magic != *b"9FPR" && !sidecar
         })
         .collect();
     damaged.sort();
@@ -1424,6 +1431,7 @@ mod startup_archive_tests {
         }
         let file = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).unwrap();
         file("appdata0.rpf", b"9FPR\0\0\0\0");
+        file("._appdata0.rpf", &[0, 5, 22, 7, 0, 2, 0, 0]);
         file("levels.RPF", b"9FPR\0\0\0\0");
         file("audio.rpf", &[0; 64]);
         file("pack/story000/data/maps.rpf", b"9FPR\0\0\0\0");

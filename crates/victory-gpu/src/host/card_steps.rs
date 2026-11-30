@@ -7,6 +7,8 @@ use std::sync::Arc;
 use super::*;
 use crate::shadow::Shadow;
 
+mod constant_gather;
+
 /// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
 /// (`Step::Fill` with a descriptor slot of its own or shared scratch memory),
 /// `2` the title's buffer copies (`Step::Copy`) too, with the steps of the
@@ -383,6 +385,46 @@ fn lay_out(places: &mut [Place], gap: usize) -> Vec<Span> {
     spans
 }
 
+/// Pack constant slots sharing the same source offset modulo 256 into one
+/// card-to-card snapshot. Rebasing the destination aligns all their CBVs.
+/// Bytes stay in GPU memory and are consumed by the original draws. Only
+/// gaps of at most 512 bytes are copied between unaligned slots. Each
+/// resource and dependency level keeps its own snapshots.
+fn pack_slots(places: &mut [Place], gap: usize, budget: u64) -> Vec<Span> {
+    if gap == 0 || places.len() < 2 {
+        return lay_out(places, gap);
+    }
+    let phase = |p: Place| if p.slot { p.src % 256 } else { 0 };
+    let mut order: Vec<usize> = (0..places.len()).collect();
+    order.sort_unstable_by_key(|&i| {
+        let p = places[i];
+        (p.from, p.level, phase(p), p.src, i)
+    });
+    let mut spans = Vec::<Span>::with_capacity(places.len());
+    let mut end = 0u64;
+    for i in order {
+        let p = places[i];
+        let residue = phase(p);
+        if let Some(last) = spans.last_mut() {
+            let first = places[last.first];
+            let max_gap = if residue == 0 { gap } else { gap.min(512) };
+            if p.from == first.from && p.level == last.level && residue == phase(first)
+                && p.src.saturating_sub(last.src + last.len) <= max_gap
+            {
+                places[i].at = last.at + (p.src - last.src) as u64;
+                last.len = last.len.max(p.src + p.len - last.src);
+                end = last.at + last.len as u64;
+                continue;
+            }
+        }
+        let at = end.next_multiple_of(256) + ((p.src % 256 + 256 - residue) % 256) as u64;
+        places[i].at = at;
+        spans.push(Span { first: i, src: p.src, len: p.len, level: p.level, at });
+        end = at + p.len as u64;
+    }
+    if end > budget { lay_out(places, gap) } else { spans }
+}
+
 /// How a fill's bytes get where its list reads them, if the card brings
 /// them.
 #[derive(Clone)]
@@ -702,8 +744,6 @@ fn plan_with(
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
         _ => Ok(()),
     };
-    let mut taken = vec![false; does.len()];
-    let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
     for (i, d) in does.iter().enumerate() {
         match *d {
@@ -718,6 +758,13 @@ fn plan_with(
             _ => {}
         }
     }
+    if served.is_empty() && crate::asked_for!("VICTORY_INDEPENDENT_FILLS") && independent_fills(does, &more) {
+        // Each requested operation only reads title memory and writes a private
+        // GPU slot. No copy writes any byte it reads. All are on the first level.
+        return Ok(more.into_iter().map(|i| (i, 0)).collect());
+    }
+    let mut taken = vec![false; does.len()];
+    let (mut read, mut written) = (Vec::new(), Vec::new());
     while !more.is_empty() {
         // (Joined once for the round: one by one the 2,800 fills of a frame
         // sorted the ranges each time, 16 ms of the submitting thread.)
@@ -838,6 +885,30 @@ fn plan_with(
         out.push((i, level));
     }
     Ok(out)
+}
+
+/// A read-only first level can be returned without closing dependencies over
+/// all the steps. An overlap (including one with a placed copy) leaves both
+/// ordering and forwarding to the full planner.
+fn independent_fills(does: &[Does], asked: &[usize]) -> bool {
+    if asked.len() > most() {
+        return false;
+    }
+    if asked.is_empty() {
+        return true;
+    }
+    let mut destinations = Vec::new();
+    for step in does {
+        if let Does::Copy { dst, len, .. } | Does::Placed { dst, len, .. } = *step {
+            if destinations.len() == 16 { return false; }
+            if len != 0 { destinations.push((dst, dst.saturating_add(len))); }
+        }
+    }
+    asked.iter().all(|&i| match does[i] {
+        Does::Fill { src, len, to: true, .. } => len == 0 || !destinations.iter()
+            .any(|&dst| meet(dst, (src, src.saturating_add(len)))),
+        _ => false,
+    })
 }
 
 /// For [`plan_with`]: the fills of `does` that are `taken` and read only bytes
@@ -1020,6 +1091,13 @@ fn holder(writers: &Writers, from: usize, to: usize) -> Result<Arc<Shadow>, &'st
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
 pub(super) fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
+    describe_steps(written, runs, |_, _| {})
+}
+
+/// Capturing fill destinations while the list is already locked lets the
+/// submission reuse that exact destination without looking up the list and
+/// taking its lock again for every chosen fill.
+fn describe_steps(written: &[(usize, usize)], runs: &[&HostList], mut capture: impl FnMut(usize, &FillTo)) -> (Vec<Does>, Vec<(usize, usize)>) {
     let _walk = lean::walking(lean::Walk::DoesOf);
     // Room for every step from the start. Grown from nothing, the two vectors
     // were reallocated and their new memory faulted in for each submission
@@ -1049,6 +1127,9 @@ pub(super) fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Do
                     }
                 }
                 continue;
+            }
+            if let Step::Fill(_, _, _, Some(to)) = step {
+                capture(does.len(), to);
             }
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
@@ -1256,6 +1337,18 @@ enum To {
     Buffer(ID3D12Resource, u64),
 }
 
+fn global_uav() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    }
+}
+
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
 /// are copied into `between` (source, offset in it, offset in `between`,
 /// bytes), then `writes` out of it (destination, offset in it, offset in
@@ -1291,15 +1384,7 @@ fn record(
     unsafe {
         if first {
             // What earlier lists' shaders wrote, first.
-            crate::barstat::rb(list, &[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(None),
-                    }),
-                },
-            }]);
+            crate::barstat::rb(list, &[global_uav()]);
         } else {
             crate::barstat::rb(list, &[transition(between, constants, dest)]);
         }
@@ -1830,7 +1915,16 @@ impl Host {
         // each `spent.next` begins the next, and a return from a part,
         // refusals and "nothing chosen" among them, counts that part.
         let mut planning = lean::planning(lean::PlanPart::Choose);
-        let (mut does, steps) = does_of(written, runs);
+        let capture = crate::asked_for!("VICTORY_CARD_FILL_LOOKUP");
+        let mut targets: Vec<Option<FillTo>> = Vec::new();
+        let (mut does, steps) = if capture {
+            describe_steps(written, runs, |i, to| {
+                targets.resize_with(i + 1, || None);
+                targets[i] = Some(to.clone());
+            })
+        } else {
+            does_of(written, runs)
+        };
         let serve = placed_fills();
         let by_source = !serve && placed_reads() && read_behind_placed(&mut does, written) > 0;
         if by_source && placed_read_on_cpu(&does, written) {
@@ -1936,7 +2030,11 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
+                _ => match if capture {
+                    targets.get_mut(i).and_then(Option::take)
+                } else {
+                    fill_to(runs, steps[i])
+                } {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer, offset)) => To::Buffer(buffer, offset),
                     None => continue,
@@ -1966,7 +2064,11 @@ impl Host {
                 to,
             });
         }
-        let read_spans = lay_out(&mut read_at, join_gap());
+        let read_spans = if crate::asked_for!("VICTORY_CARD_PACK_SLOTS") {
+            pack_slots(&mut read_at, join_gap(), between_most())
+        } else {
+            lay_out(&mut read_at, join_gap())
+        };
         let end = read_spans.iter().map(|s| s.at + s.len as u64).max().unwrap_or(0);
         // (At most [`between_most`]: `VICTORY_CARD_STEPS_MOST` grows it.)
         if end > between_most() {
@@ -2063,7 +2165,34 @@ impl Host {
                 }
             }
             read_once += reads.len() as u64;
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
+            // A lone shadow-to-shadow copy has no descriptor or later step reading
+            // its snapshot. Both buffers live on the card. Copy its bytes there
+            // once instead of writing and rereading the intermediate GPU buffer.
+            let direct = crate::asked_for!("VICTORY_CARD_DIRECT_COPY")
+                && ops.len() == 1 && matches!(ops[0].to, To::Copy(..))
+                && forwards.is_empty() && !late::on();
+            if let (true, &[(src, from, _, len)], &[(dst, to, _, n)]) = (direct, reads.as_slice(), writes.as_slice())
+                && len == n && src.as_raw() != dst.as_raw()
+            {
+                // SAFETY: the same live, bounded regions as record; transitioning
+                // both out of COMMON orders earlier accesses before the copy.
+                unsafe {
+                    let list = &own.list.list;
+                    let common = D3D12_RESOURCE_STATE_COMMON;
+                    let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    let dest = D3D12_RESOURCE_STATE_COPY_DEST;
+                    crate::barstat::rb(list, &[transition(src, common, source), transition(dst, common, dest)]);
+                    list.CopyBufferRegion(dst, to, src, from, len);
+                    crate::barstat::rb(list, &[transition(src, source, common), transition(dst, dest, common)]);
+                }
+            } else {
+                let gathered = level == 0
+                    && crate::asked_for!("VICTORY_CARD_GATHER_CONSTANTS")
+                    && constant_gather::record(self, &own, &reads, &writes);
+                if !gathered {
+                    record(level == 0, &own.list.list, &own.between, &reads, &writes);
+                }
+            }
         }
         // What the fills read, read back ([`late`]): each place once, and
         // where its bytes are in the buffer between.
@@ -2404,6 +2533,36 @@ mod tests {
         assert!(spans.len() <= 3, "{spans:?}");
     }
 
+    #[test]
+    fn nonaligned_constant_slots_share_an_aligned_snapshot() {
+        let mut places: Vec<_> = (0..64).map(|i| place(1, 0x1030 + i * 256, 128, 0, true)).collect();
+        places.extend([place(1, 0x1040, 32, 0, true), place(1, 0x1030, 48, 1, true), place(7, 0x1030, 32, 0, true)]);
+        let spans = pack_slots(&mut places, 4096, 1 << 20);
+        laid_out_right(&places, &spans);
+        assert_eq!(spans.len(), 4);
+        let src: Vec<u8> = (0..0x8000usize).map(|i| ((i * 271 + i / 256) % 251) as u8).collect();
+        let mut dst = vec![0u8; 1 << 17];
+        for span in &spans {
+            let offset = span.at as usize;
+            dst[offset..offset + span.len].copy_from_slice(&src[span.src..span.src + span.len]);
+        }
+        for p in &places {
+            let offset = p.at as usize;
+            assert_eq!(&dst[offset..offset + p.len], &src[p.src..p.src + p.len]);
+        }
+    }
+
+    #[test]
+    fn grouped_slots_fall_back_if_padding_exceeds_the_budget() {
+        let mut places = vec![place(2, 0x1010, 8, 0, true), place(2, 0x1310, 8, 0, true), place(2, 0x1420, 8, 0, true)];
+        let mut reference = places.clone();
+        let old = lay_out(&mut reference, 4096);
+        let spans = pack_slots(&mut places, 4096, 128);
+        laid_out_right(&places, &spans);
+        assert_eq!(spans.len(), old.len());
+        assert!(places.iter().zip(&reference).all(|(a,b)| a.at == b.at));
+    }
+
     /// No joining: every place its own copy on 256 bytes, as before.
     #[test]
     fn no_gap_is_a_copy_for_each_place() {
@@ -2454,6 +2613,16 @@ mod tests {
 
     fn fill(src: usize, len: usize, asked: bool) -> Does {
         Does::Fill { src, len, asked, to: true, slot: true }
+    }
+
+    #[test]
+    fn isolated_fills_exclude_intersecting_copy_destinations() {
+        let requested = fill(0x1000, 16, true);
+        assert!(independent_fills(&[requested, copy(0x1010, 9, 8, false)], &[0]));
+        assert!(!independent_fills(&[requested, copy(0x100f, 9, 8, false)], &[0]));
+        assert!(!independent_fills(&[requested, copy(0x3000, 9, 8, true)], &[0, 1]));
+        assert!(!independent_fills(&[requested, Does::Placed { dst: 0x1000, src: 3, len: 1, cpu_source_wait: false }], &[0]));
+        assert!(!independent_fills(&[stuck(0x1000, 16)], &[0]));
     }
 
     fn stuck(src: usize, len: usize) -> Does {
