@@ -14368,7 +14368,7 @@ impl Batch {
         }
         // The walk over the steps is timed ([`lean::walking`]); the guard goes
         // before the flush is counted.
-        let (due, found) = {
+        let (mut due, found) = {
             let _walk = lean::walking(lean::Walk::RefreshFront);
             let mut due = Vec::new();
             self.touches.clear();
@@ -14442,6 +14442,9 @@ impl Batch {
         // finish more of them within the probe.
         if !small && big_first() {
             longest_first(&mut spans);
+            if due.len() > 1 {
+                due.sort_unstable_by(|a, b| b.memory().1.cmp(&a.memory().1));
+            }
         }
         lean::spread(spans.len() + due.len(), small, move |i| {
             // The textures first: they are the longer pieces.
@@ -14560,6 +14563,7 @@ impl Batch {
         // The time counted is the time it took, not the threads' sum.
         let started = std::time::Instant::now();
         let before = PREPARING[2].load(Ordering::Relaxed);
+        self.due.sort_unstable_by(|a, b| b.memory().1.cmp(&a.memory().1));
         crate::shadow::wide_each_scoped(self.due.len(), 1, &|lo, hi| {
             for staging in &self.due[lo..hi] {
                 staging.refresh();
