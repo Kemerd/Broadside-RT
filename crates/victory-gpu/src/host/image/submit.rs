@@ -258,11 +258,10 @@ pub(in crate::host) fn plan(
 const BESIDE_GRAIN: usize = 32;
 
 /// A plan begun on the helper threads while the submission's steps run:
-/// the imaged spans, one slot a span (written by whichever thread walks the
-/// span, read only by [`plan_join`]), and the jobs.
+/// The imaged spans, each job's contiguous results in span order, and the jobs.
 pub(in crate::host) struct Planning {
     imaged: Arc<Vec<(Arc<Shadow>, usize, usize)>>,
-    slots: Arc<Vec<Mutex<Vec<ImageRun>>>>,
+    slots: Arc<Vec<Mutex<Vec<Vec<ImageRun>>>>>,
     beside: crate::shadow::Beside,
 }
 
@@ -288,20 +287,19 @@ pub(in crate::host) fn plan_begin(spans: &[(Arc<Shadow>, usize, usize)]) -> Opti
         return None;
     }
     let imaged = Arc::new(imaged);
-    let slots: Arc<Vec<Mutex<Vec<ImageRun>>>> =
-        Arc::new(imaged.iter().map(|_| Mutex::new(Vec::new())).collect());
-    // Jobs of BESIDE_GRAIN spans each, one slot a span.
+    let slots: Arc<Vec<Mutex<Vec<Vec<ImageRun>>>>> = Arc::new(
+        imaged.chunks(BESIDE_GRAIN).map(|_| Mutex::new(Vec::new())).collect()
+    );
     let jobs: Vec<Box<dyn FnOnce() + Send>> = (0..imaged.len())
         .step_by(BESIDE_GRAIN)
         .map(|lo| {
             let (imaged, slots) = (imaged.clone(), slots.clone());
             let hi = (lo + BESIDE_GRAIN).min(imaged.len());
             Box::new(move || {
-                for i in lo..hi {
-                    let (shadow, from, to) = &imaged[i];
-                    let runs = shadow.image_stale(*from, to - from);
-                    *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = runs;
-                }
+                let runs = imaged[lo..hi].iter()
+                    .map(|(shadow, from, to)| shadow.image_stale(*from, to - from))
+                    .collect();
+                *slots[lo / BESIDE_GRAIN].lock().unwrap_or_else(|e| e.into_inner()) = runs;
             }) as Box<dyn FnOnce() + Send>
         })
         .collect();
@@ -324,7 +322,7 @@ pub(in crate::host) fn plan_join(planning: Planning) -> Vec<(Arc<Shadow>, Vec<Im
         &imaged,
         slots
             .iter()
-            .map(|slot| std::mem::take(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()))),
+            .flat_map(|slot| std::mem::take(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()))),
     );
     let joined = us(began);
     add(stat::US_PLAN, joined);
@@ -631,7 +629,17 @@ fn prelude(
                     at += n;
                 }
             } else {
-                wholes.push((copy, from, run.at as u64, run.len as u64));
+                let at = run.at as u64;
+                let len = run.len as u64;
+                if let Some((previous_copy, previous_from, previous_at, previous_len)) = wholes.last_mut()
+                    && *previous_copy == copy
+                    && previous_from.checked_add(*previous_len) == Some(from)
+                    && previous_at.checked_add(*previous_len) == Some(at)
+                {
+                    *previous_len += len;
+                } else {
+                    wholes.push((copy, from, at, len));
+                }
             }
         }
         if parts.len() > first {
@@ -735,7 +743,8 @@ fn prelude(
         // had twins before this take.
         if let (Some(capture), false) = (capture, wholes.is_empty()) {
             states.want(&capture.stage, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            for &(copy, ..) in &wholes {
+            for ranges in wholes.chunk_by(|a, b| a.0 == b.0) {
+                let copy = ranges[0].0;
                 let shadow = &plan[copy].0;
                 states.want(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST);
                 if had_twins(copy)
@@ -746,14 +755,16 @@ fn prelude(
                 }
             }
             states.flush(list);
-            for &(copy, from, at, len) in &wholes {
+            for ranges in wholes.chunk_by(|a, b| a.0 == b.0) {
+                let copy = ranges[0].0;
                 let shadow = &plan[copy].0;
-                list.CopyBufferRegion(&shadow.buffer, at, &capture.stage, from, len);
-                if had_twins(copy)
-                    && let Some((seen, gathered)) = shadow.image_twins()
-                {
-                    list.CopyBufferRegion(seen, at, &capture.stage, from, len);
-                    list.CopyBufferRegion(gathered, at, &capture.stage, from, len);
+                let twins = if had_twins(copy) { shadow.image_twins() } else { None };
+                for &(_, from, at, len) in ranges {
+                    list.CopyBufferRegion(&shadow.buffer, at, &capture.stage, from, len);
+                    if let Some((seen, gathered)) = twins {
+                        list.CopyBufferRegion(seen, at, &capture.stage, from, len);
+                        list.CopyBufferRegion(gathered, at, &capture.stage, from, len);
+                    }
                 }
             }
         }

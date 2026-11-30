@@ -157,6 +157,44 @@ impl Made {
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// How a host descriptor slot keeps the resource it views alive.
+///
+/// Ordinary slots (title slots, CBV slots, shared tables, and default dynamic
+/// slots) hold a per-slot COM reference (`Owned`). Non-shared dynamic table
+/// slots under `VICTORY_LIST_SLOT_LIFETIME=1` share one `Arc<ID3D12Resource>`
+/// per unique view with the recording `HostList`, which keeps its clone alive
+/// through the list's final GPU fence (`reset` / `Detached` drop). Removing a
+/// `List` hold drops only an `Arc` clone unless this slot held the last
+/// reference (stale slot after the list let go), in which case
+/// `Arc::into_inner` recovers the COM resource and retires it to the grave.
+enum SlotHold {
+    Owned(ID3D12Resource),
+    List(std::sync::Arc<ID3D12Resource>),
+}
+
+impl SlotHold {
+    #[inline]
+    fn resource(&self) -> &ID3D12Resource {
+        match self {
+            SlotHold::Owned(r) => r,
+            SlotHold::List(r) => r,
+        }
+    }
+
+    #[inline]
+    fn as_raw(&self) -> *mut std::ffi::c_void {
+        windows::core::Interface::as_raw(self.resource())
+    }
+
+    #[inline]
+    fn into_retire(self) -> Option<ID3D12Resource> {
+        match self {
+            SlotHold::Owned(r) => Some(r),
+            SlotHold::List(arc) => std::sync::Arc::into_inner(arc),
+        }
+    }
+}
+
 pub(crate) struct HostHeap {
     /// Identity of this host heap instance, checked by [`release`] so a stale
     /// list resetting after a title heap was replaced at the same address does
@@ -214,7 +252,7 @@ pub(crate) struct HostHeap {
     /// A lock for each slot: one for the heap was what the recording threads
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
-    kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    kept: Box<[Mutex<Option<SlotHold>>]>,
     /// Two-level 64-bit bitmap allocator for dynamic slots (taken by lists
     /// not yet reset), with its next-fit cursor and `too_long` watermark.
     next: Mutex<DynamicSlots>,
@@ -4507,7 +4545,7 @@ impl HostHeap {
                 // (A lock to a slot: see `kept`.)
                 let raw = {
                     let r = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    windows::core::Interface::as_raw(r.as_ref()?) as usize
+                    r.as_ref()?.as_raw() as usize
                 };
                 raws.contains(&raw).then(|| {
                     let i = i as u32;
@@ -5098,9 +5136,7 @@ impl HostHeap {
         }
         // Use the normal submission retirement path with the slot locks
         // and allocator lock released.
-        for resource in retired {
-            crate::host::retire_resource(resource);
-        }
+        crate::host::retire_resources(retired);
     }
 
     /// Takes the resources the taken dynamic slots `at..at + n` keep into
@@ -5109,7 +5145,8 @@ impl HostHeap {
         for slot in at..at.saturating_add(n).min(self.dynamic) {
             if slots.is_taken(slot) == Some(true)
                 && let Some(kept) = self.kept.get((self.count + slot) as usize)
-                && let Some(resource) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
+                && let Some(hold) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
+                && let Some(resource) = hold.into_retire()
             {
                 retired.push(resource);
             }
@@ -5139,9 +5176,7 @@ impl HostHeap {
             }
             self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
         }
-        for resource in retired {
-            crate::host::retire_resource(resource);
-        }
+        crate::host::retire_resources(retired);
     }
 
     /// Number of currently free dynamic slots (for tests).
@@ -5170,7 +5205,13 @@ impl HostHeap {
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    pub(crate) fn make_listed(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        list_lifetime: Option<&crate::host::HostList>,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -5185,20 +5226,29 @@ impl HostHeap {
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
-            let emit = |made: &ListView, views: &ListViews| -> Listed {
-                self.copy_from(index, views.slot(made.at));
+            let (start_ptr, step) = (views.start, views.step);
+            debug_assert!(!windows::core::Interface::as_raw(&views.heap).is_null());
+            let emit = |made: &mut ListView| -> Listed {
+                let slot = |i: u32| {
+                    debug_assert!(i < ListViews::SLOTS);
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start_ptr + i as usize * step }
+                };
+                self.copy_from(index, slot(made.at));
                 if made.twin && twins {
-                    self.copy_from(self.raw + index, views.slot(made.at + 1));
+                    self.copy_from(self.raw + index, slot(made.at + 1));
                     self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
                 } else {
                     self.clear_twin(index);
                 }
                 self.write_stride(index, made.stride_word);
-                self.keep_ref(index, made.kept.as_ref());
+                match list_lifetime {
+                    Some(list) => self.keep_list(index, list_hold(made, list)),
+                    None => self.keep_ref(index, made.kept.as_ref()),
+                }
                 made.listed
             };
-            if let Some(made) = views.made.get(&words) {
-                return Some(emit(made, views));
+            if let Some(made) = views.made.get_mut(&words) {
+                return Some(emit(made));
             }
             let view = super::view_at(words[1], words[2])?;
             let at = 2 * views.made.len() as u32;
@@ -5215,10 +5265,83 @@ impl HostHeap {
                 ready: (0, 0, false),
                 tabled: None,
             };
-            let entry = ListView { view, at, twin, stride_word, kept, listed };
-            let result = emit(&entry, views);
+            let mut entry = ListView {
+                view,
+                at,
+                twin,
+                stride_word,
+                kept,
+                shared: None,
+                kept_on_list: 0,
+                listed,
+            };
+            let result = emit(&mut entry);
             views.made.insert(words, entry);
             Some(result)
+        })
+    }
+
+    /// Copies an uninterrupted run of already-ready descriptors from this
+    /// recording's CPU-only heap into adjacent dynamic slots. Ownership of each
+    /// slot and its stride stay as for make_listed. Stop before any entry that
+    /// needs a resource transition, a table notification, or a raw twin.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn copy_ready_listed(
+        &self,
+        recording: u64,
+        table: u64,
+        first: u32,
+        start: u32,
+        end: u32,
+        list_lifetime: Option<&crate::host::HostList>,
+        mut ready: impl FnMut(u32, Listed) -> bool,
+    ) -> u32 {
+        const GROUP: usize = 32;
+        if self.sampler || end - start < 2 {
+            return 0;
+        }
+        let Some(device) = host().map(|h| &h.device) else { return 0 };
+        LIST_VIEWS.with(|views| {
+            let mut views = views.borrow_mut();
+            let Some(views) = views.as_mut().filter(|v| v.recording == recording) else { return 0 };
+            let (start_ptr, step) = (views.start, views.step);
+            debug_assert!(!windows::core::Interface::as_raw(&views.heap).is_null());
+            let mut sources = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); GROUP];
+            let mut count = 0;
+            for k in start..end.min(start.saturating_add(GROUP as u32)) {
+                let Some(words) = super::record_at(table + u64::from(k) * 32) else { break };
+                let Some(made) = views.made.get_mut(&words) else { break };
+                let index = first + k;
+                if (made.twin && (index as usize) < self.twins.len()) || !ready(k, made.listed) {
+                    break;
+                }
+                debug_assert!(made.at < ListViews::SLOTS);
+                sources[count] = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start_ptr + made.at as usize * step };
+                self.clear_twin(index);
+                self.write_stride(index, made.stride_word);
+                match list_lifetime {
+                    Some(list) => self.keep_list(index, list_hold(made, list)),
+                    None => self.keep_ref(index, made.kept.as_ref()),
+                }
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get(index as usize) {
+                    written.store(crate::host::coarse_ms() as u32, Ordering::Relaxed);
+                }
+                count += 1;
+            }
+            let count = count as u32;
+            let dest = self.cpu(first + start);
+            // SAFETY: each source names one descriptor in the TLS CPU heap, which
+            // remains borrowed until this synchronous copy returns. The destination
+            // allocation holds this many consecutive non-overlapping descriptors.
+            unsafe {
+                if count == 1 {
+                    device.CopyDescriptorsSimple(1, dest, sources[0], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                } else if count > 1 {
+                    device.CopyDescriptors(1, &dest, Some(&count), count, sources.as_ptr(), None, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                }
+            }
+            count
         })
     }
 
@@ -5282,15 +5405,22 @@ impl HostHeap {
         let old = {
             use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+            // Only short-circuit when the slot already owns the same COM ref:
+            // a `List` hold is tied to another list's lifetime and must be
+            // replaced with an independent `Owned` ref.
+            let same = match (&*slot, &resource) {
+                (None, None) => true,
+                (Some(SlotHold::Owned(cur)), Some(res)) => cur.as_raw() == res.as_raw(),
+                _ => false,
+            };
+            if same {
                 return;
             }
-            std::mem::replace(&mut *slot, resource)
+            std::mem::replace(&mut *slot, resource.map(SlotHold::Owned))
         };
         // A running submission may still read the old resource through
         // this slot.
-        if let Some(old) = old {
+        if let Some(old) = old.and_then(SlotHold::into_retire) {
             crate::host::retire_resource(old);
         }
     }
@@ -5304,22 +5434,56 @@ impl HostHeap {
         let old = {
             use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to clone or retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+            // The same `Owned` ref again: nothing to clone or retire.
+            let same = match (&*slot, resource) {
+                (None, None) => true,
+                (Some(SlotHold::Owned(cur)), Some(res)) => cur.as_raw() == res.as_raw(),
+                _ => false,
+            };
+            if same {
                 return;
             }
-            std::mem::replace(&mut *slot, resource.cloned())
+            std::mem::replace(&mut *slot, resource.cloned().map(SlotHold::Owned))
         };
         // A running submission may still read the old resource through
         // this slot.
-        if let Some(old) = old {
+        if let Some(old) = old.and_then(SlotHold::into_retire) {
+            crate::host::retire_resource(old);
+        }
+    }
+
+    /// As [`HostHeap::keep_ref`], storing a per-list shared `Arc` hold
+    /// (`VICTORY_LIST_SLOT_LIFETIME=1`) whose COM reference is owned by the
+    /// recording `HostList` through its final fence.
+    fn keep_list(&self, index: u32, resource: Option<&std::sync::Arc<ID3D12Resource>>) {
+        let Some(slot) = self.kept.get(index as usize) else {
+            return;
+        };
+        let old = {
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let same = match (&*slot, resource) {
+                (None, None) => true,
+                (Some(SlotHold::List(cur)), Some(res)) => std::sync::Arc::ptr_eq(cur, res),
+                _ => false,
+            };
+            if same {
+                return;
+            }
+            std::mem::replace(&mut *slot, resource.cloned().map(SlotHold::List))
+        };
+        if let Some(old) = old.and_then(SlotHold::into_retire) {
             crate::host::retire_resource(old);
         }
     }
 
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
-        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.kept
+            .get(index as usize)?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|h| h.resource().clone())
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -10307,6 +10471,7 @@ void main() {
 
     #[test]
     fn dynamic_slots_populate_and_clear_stride_table() {
+        use windows::core::Interface;
         use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
         let Some(heap) = HostHeap::new(false, 4) else {
             return; // no host GPU
@@ -10362,12 +10527,31 @@ void main() {
         let mut slot_mem = [0u32; 8];
         crate::descriptor::record(slot_mem.as_mut_ptr() as u64, u16x4);
         let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
-        assert!(heap.make_listed(0x1234, rec, s0).is_some());
+        assert!(heap.make_listed(0x1234, rec, s0, None).is_some());
         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
         heap.make_null(s0 + 3);
         assert_eq!(read_stride(s0 + 3), 0);
-        assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
+        assert!(heap.make_listed(0x1234, rec, s0 + 3, None).is_some());
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
+        let mut table = [0u32; 32];
+        table[..8].copy_from_slice(&slot_mem);
+        table[8..16].copy_from_slice(&slot_mem);
+        table[24..].copy_from_slice(&slot_mem);
+        let table = table.as_ptr() as u64;
+        heap.make_null(s0 + 1);
+        let unchanged = heap.copy_ready_listed(0x1235, table, s0, 0, 4, None, |_, _| true);
+        assert_eq!(unchanged, 0);
+        assert_eq!(heap.copy_ready_listed(0x1234, table, s0, 0, 4, None, |_, _| false), 0);
+        let copied = heap.copy_ready_listed(0x1234, table, s0, 0, 4, None, |_, _| true);
+        if heap.twins.get(s0 as usize).is_some_and(|t| t.load(Ordering::Relaxed)) {
+            assert_eq!(copied, 0);
+        } else {
+            assert_eq!(copied, 2);
+            assert_eq!(read_stride(s0 + 1), 8 | VIEW_INTEGER);
+            assert_eq!(read_stride(s0 + 2), 0);
+            assert_eq!(heap.kept_in(s0).as_ref().map(Interface::as_raw),
+                heap.kept_in(s0 + 1).as_ref().map(Interface::as_raw));
+        }
     }
 
     /// Regression test for the `null < PORTABLE_VIEWS` off-by-one bug: on
@@ -10891,7 +11075,31 @@ struct ListView {
     twin: bool,
     stride_word: u32,
     kept: Kept,
+    /// Shared per-recording handle (`VICTORY_LIST_SLOT_LIFETIME=1`), lazily
+    /// wrapped once from `kept` and attached to each recording `HostList`.
+    shared: Option<std::sync::Arc<ID3D12Resource>>,
+    /// Global recording generation that last received a clone of `shared`,
+    /// so cut lists and reset lists re-attach it cleanly.
+    kept_on_list: u64,
     listed: Listed,
+}
+
+/// Returns the shared per-recording handle for `made`, attaching one clone to
+/// `list` on the first use by this recording generation.
+fn list_hold<'a>(
+    made: &'a mut ListView,
+    list: &crate::host::HostList,
+) -> Option<&'a std::sync::Arc<ID3D12Resource>> {
+    let resource = made.kept.as_ref()?;
+    let arc = made
+        .shared
+        .get_or_insert_with(|| std::sync::Arc::new(resource.clone()));
+    let key = list.resets();
+    if made.kept_on_list != key {
+        list.keep_slot_resource(std::sync::Arc::clone(arc));
+        made.kept_on_list = key;
+    }
+    Some(arc)
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
@@ -10969,6 +11177,15 @@ pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
 }
 
+/// Whether non-shared fresh dynamic descriptor tables (`State::tables` with
+/// `VICTORY_SHARED_TABLES` off) share one `Arc<ID3D12Resource>` per unique
+/// view with the recording `HostList` instead of cloning and retiring a
+/// duplicate COM reference per slot (`VICTORY_LIST_SLOT_LIFETIME=1`; off by
+/// default).
+pub(crate) fn list_slot_lifetime() -> bool {
+    crate::asked_for!("VICTORY_LIST_SLOT_LIFETIME")
+}
+
 #[cfg(test)]
 mod zero_alloc_tests {
     use super::*;
@@ -11035,6 +11252,186 @@ mod zero_alloc_tests {
         assert!(matches!(crate::host::references(&buf_b), 1 | 2));
 
         heap.release(heap.id(), s0, 1, true);
+    }
+
+    #[test]
+    fn list_slot_lifetime_preserves_identity_avoids_duplicate_retire_and_handles_stale_owners() {
+        use windows::core::Interface;
+
+        let Some(h) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let list_a = h.new_list().expect("host list A");
+        let list_b = h.new_list().expect("host list B");
+        let (buf_a, _) = h.upload_buffer(256).expect("upload buffer A");
+        let (buf_b, _) = h.upload_buffer(256).expect("upload buffer B");
+
+        assert_eq!(crate::host::references(&buf_a), 1);
+        assert_eq!(crate::host::references(&buf_b), 1);
+
+        // One shared Arc attached to `list_a` backs four dynamic slots without
+        // taking duplicate COM refs per slot.
+        let s0 = heap.dynamic(4).unwrap();
+        let shared_a = std::sync::Arc::new(buf_a.clone());
+        list_a.keep_slot_resource(std::sync::Arc::clone(&shared_a));
+        assert_eq!(list_a.slot_kept_len(), 1);
+        for k in 0..4 {
+            heap.keep_list(s0 + k, Some(&shared_a));
+        }
+        // Re-binding the exact same Arc is a no-op.
+        heap.keep_list(s0, Some(&shared_a));
+        drop(shared_a);
+        // Only local `buf_a` + the single `ID3D12Resource` inside `Arc`.
+        assert_eq!(crate::host::references(&buf_a), 2);
+        for k in 0..4 {
+            assert_eq!(
+                heap.kept_in(s0 + k).as_ref().map(Interface::as_raw),
+                Some(buf_a.as_raw())
+            );
+            assert_eq!(heap.shows(s0 + k, &buf_a), Some(true));
+            assert_eq!(heap.shows(s0 + k, &buf_b), Some(false));
+            #[cfg(feature = "diagnostics")]
+            assert_eq!(
+                heap.shown(s0 + k).as_ref().map(Interface::as_raw),
+                Some(buf_a.as_raw())
+            );
+        }
+        let raws = std::collections::HashSet::from([buf_a.as_raw() as usize]);
+        assert_eq!(heap.slots_showing(&raws, 1, 0).len(), 4);
+
+        // Scratch release at landing must keep `slot_kept` alive through the
+        // final list fence / reset.
+        list_a.release_scratch();
+        assert_eq!(list_a.slot_kept_len(), 1);
+        assert_eq!(crate::host::references(&buf_a), 2);
+
+        // Releasing the dynamic slots clears `kept` without retiring duplicates
+        // while `list_a` still owns the primary `Arc`.
+        heap.release_batch(heap.id(), [(s0, 4)], true);
+        for k in 0..4 {
+            assert!(heap.kept_in(s0 + k).is_none());
+            assert!(heap.shows(s0 + k, &buf_a).is_none());
+        }
+        assert_eq!(crate::host::references(&buf_a), 2);
+
+        // Resetting `list_a` drops its `slot_kept` clone and releases the COM
+        // reference cleanly after the list's final fence.
+        list_a.close();
+        list_a.reset();
+        assert_eq!(list_a.slot_kept_len(), 0);
+        assert_eq!(crate::host::references(&buf_a), 1);
+
+        // Stale owning slots: if a list resets while dynamic slots still hold
+        // its `List` Arc (e.g. attached list after `tables_done(false)`), the
+        // slots keep the resource alive, `Owned` promotion replaces `List`
+        // rather than borrowing its lifetime, and dropping the last `List` hold
+        // retires the COM resource via `Arc::into_inner`.
+        let s1 = heap.dynamic(2).unwrap();
+        let shared_b = std::sync::Arc::new(buf_b.clone());
+        list_b.keep_slot_resource(std::sync::Arc::clone(&shared_b));
+        heap.keep_list(s1, Some(&shared_b));
+        heap.keep_list(s1 + 1, Some(&shared_b));
+        drop(shared_b);
+        list_b.close();
+        list_b.reset();
+        assert_eq!(list_b.slot_kept_len(), 0);
+        assert_eq!(crate::host::references(&buf_b), 2);
+
+        // Promoting `s1` to `Owned` with the same resource must take an
+        // independent COM reference rather than short-circuiting on `List`.
+        heap.keep_ref(s1, Some(&buf_b));
+        assert_eq!(crate::host::references(&buf_b), 3);
+        assert_eq!(heap.shows(s1, &buf_b), Some(true));
+
+        // Clearing `s1 + 1` drops the final `Arc` and retires its COM ref;
+        // `s1` still independently owns `buf_b`.
+        heap.keep_list(s1 + 1, None);
+        assert!(heap.kept_in(s1 + 1).is_none());
+        assert_eq!(heap.shows(s1, &buf_b), Some(true));
+        assert!(matches!(crate::host::references(&buf_b), 2 | 3));
+
+        heap.release(heap.id(), s1, 2, true);
+        assert!(heap.kept_in(s1).is_none());
+    }
+
+    #[test]
+    fn listed_paths_attach_shared_handle_across_copy_ready_cut_and_reset() {
+        use windows::core::Interface;
+
+        let Some(h) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let list_a = h.new_list().expect("host list A");
+        let list_b = h.new_list().expect("host list B");
+        let memory = vec![0u64; 1 << 11];
+        let addr = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let resource: [u32; 14] = [1, 0, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&[12, 1, 0, 0, 64, 0, 0, 0, 0, 0]);
+        (desc[10], desc[11]) = (addr as u32, (addr >> 32) as u32);
+        let view = View::Placed(true, resource, desc);
+
+        let mut slot_mem = [0u32; 8];
+        crate::descriptor::record(slot_mem.as_mut_ptr() as u64, view);
+        let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
+        let mut table = [0u32; 24];
+        table[..8].copy_from_slice(&slot_mem);
+        table[8..16].copy_from_slice(&slot_mem);
+        table[16..].copy_from_slice(&slot_mem);
+        let table_addr = table.as_ptr() as u64;
+
+        let s0 = heap.dynamic(4).unwrap();
+        let recording = 0x51a7_0001u64;
+        assert!(heap.make_listed(recording, rec, s0, Some(&list_a)).is_some());
+        assert_eq!(list_a.slot_kept_len(), 1);
+        let shown = heap.kept_in(s0).expect("kept resource");
+
+        // Second `make_listed` and `copy_ready_listed` on the same list reuse
+        // the existing `slot_kept` entry without duplicating it.
+        assert!(heap.make_listed(recording, rec, s0 + 3, Some(&list_a)).is_some());
+        assert_eq!(list_a.slot_kept_len(), 1);
+        let copied = heap.copy_ready_listed(recording, table_addr, s0, 0, 3, Some(&list_a), |_, _| true);
+        if copied > 0 {
+            assert_eq!(copied, 3);
+            assert_eq!(list_a.slot_kept_len(), 1);
+            for k in 0..3 {
+                assert_eq!(
+                    heap.kept_in(s0 + k).as_ref().map(Interface::as_raw),
+                    Some(shown.as_raw())
+                );
+            }
+        }
+
+        // Cut-list continuity: a second `HostList` recording under the same
+        // `recording` id attaches its own clone of the shared `Arc`.
+        assert!(heap.make_listed(recording, rec, s0 + 1, Some(&list_b)).is_some());
+        assert_eq!(list_b.slot_kept_len(), 1);
+        assert_eq!(
+            heap.kept_in(s0 + 1).as_ref().map(Interface::as_raw),
+            Some(shown.as_raw())
+        );
+
+        // Resetting `list_a` clears `slot_kept` and increments `resets()`, so
+        // reusing `list_a` even with the same `recording` id re-attaches it.
+        list_a.close();
+        list_a.reset();
+        assert_eq!(list_a.slot_kept_len(), 0);
+        assert!(heap.make_listed(recording, rec, s0 + 2, Some(&list_a)).is_some());
+        assert_eq!(list_a.slot_kept_len(), 1);
+
+        heap.release_batch(heap.id(), [(s0, 4)], true);
+        list_a.close();
+        list_a.reset();
+        list_b.close();
+        list_b.reset();
+        assert_eq!(list_a.slot_kept_len(), 0);
+        assert_eq!(list_b.slot_kept_len(), 0);
     }
 }
 

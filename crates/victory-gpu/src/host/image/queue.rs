@@ -12,7 +12,7 @@
 //! submits); used by the capture thread, the relay thread and, to wait, the
 //! submitting thread.
 
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -26,8 +26,33 @@ pub(super) struct CopyQueue {
     pub queue: ID3D12CommandQueue,
     /// Signalled with the number of each capture when its copies are done.
     pub captured: ID3D12Fence,
+    /// For the upload-only path, the last capture that finished reading title memory on the CPU.
+    pub title_read: Option<CpuRead>,
     /// Signalled with a count of the landing's fetches when one is done.
     pub fetched: ID3D12Fence,
+}
+
+/// FIFO capture jobs signal after their last CPU read. A device reset cannot advance this clock.
+#[derive(Default)]
+pub(super) struct CpuRead {
+    through: Mutex<u64>,
+    advanced: Condvar,
+}
+
+impl CpuRead {
+    pub(super) fn signal(&self, number: u64) {
+        *self.through.lock().unwrap_or_else(|e| e.into_inner()) = number;
+        self.advanced.notify_all();
+    }
+
+    fn reached(&self) -> u64 {
+        *self.through.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait(&self, value: u64) {
+        let through = self.through.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.advanced.wait_while(through, |through| *through < value).unwrap_or_else(|e| e.into_inner()));
+    }
 }
 
 static QUEUE: OnceLock<Option<CopyQueue>> = OnceLock::new();
@@ -48,12 +73,15 @@ pub(super) fn ensure(device: &ID3D12Device) -> Option<&'static CopyQueue> {
                         })?;
                     let captured: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
                     let fetched: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                    let title_read = (!super::source::parts_on() && crate::asked_for!("VICTORY_IMAGE_UPLOAD_CLOCK"))
+                        .then(CpuRead::default);
                     name(&queue, || "victory: the image's copy queue".into());
                     name(&captured, || "victory: the image's captures".into());
                     name(&fetched, || "victory: the image's fetches".into());
                     Ok(CopyQueue {
                         queue,
                         captured,
+                        title_read,
                         fetched,
                     })
                 })()
@@ -141,11 +169,14 @@ pub(super) fn wait(fence: &ID3D12Fence, value: u64) {
 impl gate::Clock for CopyQueue {
     fn reached(&self) -> u64 {
         // SAFETY: a plain query on a live fence.
-        unsafe { self.captured.GetCompletedValue() }
+        self.title_read.as_ref().map_or_else(|| unsafe { self.captured.GetCompletedValue() }, CpuRead::reached)
     }
 
     fn wait(&self, value: u64) {
-        wait(&self.captured, value);
+        match &self.title_read {
+            Some(read) => read.wait(value),
+            None => wait(&self.captured, value),
+        }
     }
 }
 
@@ -154,6 +185,25 @@ mod tests {
     use super::*;
     use crate::host::host;
     use windows::core::Interface;
+
+    #[test]
+    fn upload_snapshot_can_release_title_memory_before_the_stage_finishes() {
+        let Some(host) = host() else { return };
+        let shared = ensure(&host.device).expect("image copy queue");
+        // SAFETY: test-owned fences, independent of jobs on the shared queue.
+        let captured = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+        let mut lane = CopyQueue {
+            queue: shared.queue.clone(),
+            captured,
+            fetched: shared.fetched.clone(),
+            title_read: Some(CpuRead::default()),
+        };
+        lane.title_read.as_ref().unwrap().signal(1);
+        assert_eq!(gate::Clock::reached(&lane), 1);
+        gate::Clock::wait(&lane, 1);
+        lane.title_read = None;
+        assert_eq!(gate::Clock::reached(&lane), 0, "a DMA capture still waits for the GPU");
+    }
 
     /// A fence signalled from a queue reaches its values in order and `wait`
     /// returns for each; the clock reads the same fence.
@@ -180,11 +230,10 @@ mod tests {
         wait(&own, 2);
         // SAFETY: a plain query on a live fence.
         assert!(unsafe { own.GetCompletedValue() } >= 2);
-        // The clock reads the shared fence and nothing else.
+        // The gate follows completion of reads from the title.
         // SAFETY: a plain query on a live fence.
-        assert_eq!(gate::Clock::reached(copy), unsafe {
-            copy.captured.GetCompletedValue()
-        });
+        assert_eq!(gate::Clock::reached(copy), copy.title_read.as_ref()
+            .map_or_else(|| unsafe { copy.captured.GetCompletedValue() }, CpuRead::reached));
         // A list of the COPY type comes closed and runs empty.
         let (allocator, list) = copy_list(&host.device).expect("a copy list");
         // SAFETY: the list is closed and idle; the queue and fence are ours.

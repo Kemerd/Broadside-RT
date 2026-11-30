@@ -54,7 +54,11 @@ RWByteAddressBuffer gathered : register(u2);
 void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID) {
     uint3 p = parts.Load3((first + group.x) * 12u);
     for (uint k = 0; k < 16u; k++) {
+#ifdef COALESCED
+        uint i = k * 64u + thread.x;
+#else
         uint i = thread.x * 16u + k;
+#endif
         if (i >= p.z) return;
         uint s = stage.Load(p.x + i * 4u);
         uint was = seen.Load(p.y + i * 4u);
@@ -82,12 +86,77 @@ ByteAddressBuffer live : register(t1);
 RWByteAddressBuffer gathered : register(u0);
 RWByteAddressBuffer stream : register(u1);
 RWByteAddressBuffer counts : register(u2);
+#ifdef GROUP_RESERVE
+groupshared uint total;
+groupshared uint base;
+#endif
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID) {
     uint2 p = parts.Load2((first + group.x) * 8u);
+#ifdef WAVE_RESERVE
+    // A wave reserves all its changed dwords in one atomic operation.
+    // Keep every lane active through the prefix sum, including short final parts.
+    uint mask = 0;
+    [unroll] for (uint k = 0; k < 16u; ++k) {
+        uint i = k * 64u + thread.x;
+        if (i < p.y) {
+            uint at = p.x + i * 4u;
+            if (live.Load(at) != gathered.Load(at)) mask |= 1u << k;
+        }
+    }
+    uint changed = countbits(mask);
+    uint local = WavePrefixSum(changed);
+    uint total = WaveActiveSum(changed);
+    uint base = 0;
+    if (total && WaveIsFirstLane()) counts.InterlockedAdd(count_at, total, base);
+    base = WaveReadLaneFirst(base);
+    while (mask) {
+        uint at = p.x + (firstbitlow(mask) * 64u + thread.x) * 4u;
+        uint slot = base + local++;
+        if (slot < capacity) {
+            uint value = live.Load(at);
+            stream.Store2(stream_at + slot * 8u, uint2(at, value));
+            gathered.Store(at, value);
+        }
+        mask &= mask - 1u;
+    }
+#elif defined(GROUP_RESERVE)
+    if (thread.x == 0) total = 0;
+    GroupMemoryBarrierWithGroupSync();
+    uint mask = 0;
+    [unroll] for (uint k = 0; k < 16u; ++k) {
+        uint i = k * 64u + thread.x;
+        if (i < p.y) {
+            uint at = p.x + i * 4u;
+            if (live.Load(at) != gathered.Load(at)) mask |= 1u << k;
+        }
+    }
+    uint local = 0;
+    if (mask) InterlockedAdd(total, countbits(mask), local);
+    GroupMemoryBarrierWithGroupSync();
+    if (total == 0) return;
+    if (thread.x == 0) counts.InterlockedAdd(count_at, total, base);
+    GroupMemoryBarrierWithGroupSync();
+    // An overflow leaves GATHERED untouched for the next pass.
+    while (mask) {
+        uint k = firstbitlow(mask);
+        uint at = p.x + (k * 64u + thread.x) * 4u;
+        uint slot = base + local++;
+        if (slot < capacity) {
+            uint v = live.Load(at);
+            stream.Store2(stream_at + slot * 8u, uint2(at, v));
+            gathered.Store(at, v);
+        }
+        mask &= mask - 1u;
+    }
+#else
     for (uint k = 0; k < 16u; k++) {
+#ifdef COALESCED
+        uint i = k * 64u + thread.x;
+#else
         uint i = thread.x * 16u + k;
+#endif
         if (i >= p.y) return;
         uint at = p.x + i * 4u;
         uint v = live.Load(at);
@@ -100,6 +169,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID) {
             }
         }
     }
+#endif
 }
 "#;
 
@@ -122,11 +192,15 @@ fn make(device: &ID3D12Device, source: &str, label: &'static str) -> Option<send
     )
     .inspect_err(|e| tracing::warn!(error = %e, pass = label, "the image's pass did not compile"))
     .ok()?;
+    from_code(device, &code, label)
+}
+
+fn from_code(device: &ID3D12Device, code: &[u8], label: &'static str) -> Option<send::Pass> {
     // SAFETY: the code lives through the calls; the root signature is inside
     // it.
     unsafe {
         let root: ID3D12RootSignature = device
-            .CreateRootSignature(0, &code)
+            .CreateRootSignature(0, code)
             .inspect_err(|e| tracing::warn!(error = %e, pass = label, "no root signature for the image's pass"))
             .ok()?;
         let pso: ID3D12PipelineState = device
@@ -153,8 +227,26 @@ fn make(device: &ID3D12Device, source: &str, label: &'static str) -> Option<send
 pub(super) fn ensure(device: &ID3D12Device) -> Option<&'static Passes> {
     PASSES
         .get_or_init(|| {
-            let merge = make(device, MERGE, "merge by dword")?;
-            let gather = make(device, GATHER, "gather")?;
+            let layout = std::env::var("VICTORY_IMAGE_GATHER_LAYOUT").unwrap_or_default();
+            let defines = match layout.as_str() {
+                "coalesced" => "#define COALESCED\n",
+                "group" | "wave" => "#define COALESCED\n#define GROUP_RESERVE\n",
+                _ => "",
+            };
+            let merge = make(device, &format!("{defines}{MERGE}"), "merge by dword")?;
+            let wave = if layout == "wave" {
+                let source = format!("#define WAVE_RESERVE\n{GATHER}");
+                crate::hlsl::dxc_compile("wave image gather", &source)
+                    .inspect_err(|e| tracing::warn!(error = %e, "wave image gather unavailable"))
+                    .ok()
+                    .and_then(|code| from_code(device, &code, "wave image gather"))
+            } else {
+                None
+            };
+            if wave.is_some() {
+                tracing::info!("image gather using wave prefix sums");
+            }
+            let gather = wave.or_else(|| make(device, &format!("{defines}{GATHER}"), "gather"))?;
             Some(Passes { merge, gather })
         })
         .as_ref()
@@ -289,8 +381,11 @@ pub(super) unsafe fn record_merge(
 ///
 /// # Safety
 /// `list` is open; the addresses are those of live buffers that hold what the
-/// parts name, the stream has room for `capacity` pairs at `stream_at`, kept
-/// alive by the list until it has run.
+/// dispatch reads or writes. Start `fixed_bound` at false for each list or change of
+/// root signature, pipeline, parts table, stream or counts buffer.
+///
+/// The stream has room for `capacity` pairs at `stream_at`. The list keeps every
+/// referenced buffer alive until it has run.
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn record_gather(
     p: &Passes,
@@ -305,6 +400,7 @@ pub(super) unsafe fn record_gather(
     capacity: u32,
     counts_gpu: u64,
     count_at: u32,
+    fixed_bound: &mut bool,
 ) {
     if groups == 0 {
         return;
@@ -332,14 +428,19 @@ pub(super) unsafe fn record_gather(
     let constants = [first, capacity, count_at, stream_at];
     // SAFETY: the caller's.
     unsafe {
-        list.SetComputeRootSignature(&p.gather.root);
-        list.SetPipelineState(&p.gather.pso);
+        // The caller starts a fresh batch for each list and set of shared buffers.
+        // Intervening copies in this batch only change the constants and slots 2 and 3.
+        if !*fixed_bound {
+            list.SetComputeRootSignature(&p.gather.root);
+            list.SetPipelineState(&p.gather.pso);
+            list.SetComputeRootShaderResourceView(1, parts_gpu);
+            list.SetComputeRootUnorderedAccessView(4, stream_gpu);
+            list.SetComputeRootUnorderedAccessView(5, counts_gpu);
+            *fixed_bound = true;
+        }
         list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-        list.SetComputeRootShaderResourceView(1, parts_gpu);
         list.SetComputeRootShaderResourceView(2, live_gpu);
         list.SetComputeRootUnorderedAccessView(3, gathered_gpu);
-        list.SetComputeRootUnorderedAccessView(4, stream_gpu);
-        list.SetComputeRootUnorderedAccessView(5, counts_gpu);
         list.Dispatch(groups, 1, 1);
     }
 }
@@ -369,7 +470,7 @@ pub(super) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
 /// [`States::flush`]. A `States` lives for one list.
 pub(super) struct States {
     /// The buffer and the state it was last wanted in.
-    held: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES)>,
+    held: crate::host::ByCopy<(ID3D12Resource, D3D12_RESOURCE_STATES)>,
     /// Transitions noted and not recorded yet.
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
 }
@@ -377,7 +478,7 @@ pub(super) struct States {
 impl States {
     pub(super) fn new() -> Self {
         States {
-            held: Vec::new(),
+            held: Default::default(),
             barriers: Vec::new(),
         }
     }
@@ -389,17 +490,10 @@ impl States {
     /// [`uav_barrier`].
     pub(super) fn want(&mut self, buffer: &ID3D12Resource, state: D3D12_RESOURCE_STATES) {
         // Buffers are told apart by their interface pointer: one object, one pointer.
-        match self
-            .held
-            .iter_mut()
-            .find(|(held, _)| held.as_raw() == buffer.as_raw())
-        {
-            None => self.held.push((buffer.clone(), state)),
-            Some((_, was)) if *was == state => {}
-            Some((_, was)) => {
-                self.barriers.push(transition(buffer, *was, state));
-                *was = state;
-            }
+        let (_, was) = self.held.entry(buffer.as_raw() as usize).or_insert_with(|| (buffer.clone(), state));
+        if *was != state {
+            self.barriers.push(transition(buffer, *was, state));
+            *was = state;
         }
     }
 
@@ -691,6 +785,7 @@ mod tests {
                         capacity as u32,
                         self.counts.GetGPUVirtualAddress(),
                         0,
+                        &mut false,
                     );
                 }
             });

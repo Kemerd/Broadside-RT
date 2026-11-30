@@ -371,6 +371,14 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     .each(count, f);
 }
 
+/// Independent write-watch queries use their own pool. Landing and descriptor
+/// jobs can wait for a query, so neither pool can also run these jobs.
+pub(crate) fn each_watch(threads: usize, count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| Pool::new("victory-watch", threads)).each(count, f);
+}
+
+
 /// Calls `f` with every number below `count`, on this thread and on threads
 /// kept for making descriptors (`VICTORY_VIEW_THREADS`, 4 with this one, 6 for records; 1:
 /// on this one alone). Those for `records`, the heaps' records copied as
@@ -845,10 +853,14 @@ pub(crate) unsafe fn words(start: usize, pairs: &[[u32; 2]], notes: &mut Notes, 
     let first = (start + lo) / PAGE;
     let span = (start + hi) / PAGE - first + 1;
     let mut bits = vec![0u64; span.div_ceil(64)];
+    let mut previous_page = None;
     for &[offset, _] in pairs {
         if let Some(at) = address(offset) {
             let i = at / PAGE - first;
-            bits[i / 64] |= 1 << (i % 64);
+            if previous_page != Some(i) {
+                bits[i / 64] |= 1 << (i % 64);
+                previous_page = Some(i);
+            }
         }
     }
     let mut touched: Vec<Touched> = Vec::with_capacity(bits.iter().map(|w| w.count_ones() as usize).sum());
@@ -872,7 +884,21 @@ pub(crate) unsafe fn words(start: usize, pairs: &[[u32; 2]], notes: &mut Notes, 
         }
     }
     let (mut dwords, mut missing) = (0u64, 0u64);
-    let page_of = |touched: &[Touched], at: usize| touched.binary_search_by_key(&(at / PAGE), |t| t.page).ok();
+    // A dense run has an index for every page. In a sparse run the gather
+    // usually emits many consecutive pairs on the same page.
+    let dense = touched.len() == span;
+    let mut previous = 0;
+    let mut page_of = |touched: &[Touched], at: usize| {
+        let page = at / PAGE;
+        if dense {
+            Some(page - first)
+        } else if touched[previous].page == page {
+            Some(previous)
+        } else {
+            previous = touched.binary_search_by_key(&page, |t| t.page).ok()?;
+            Some(previous)
+        }
+    };
     // Pairs on pages with a view of ours, in the order given.
     if touched.iter().any(|t| t.view != 0) {
         for &[offset, value] in pairs {

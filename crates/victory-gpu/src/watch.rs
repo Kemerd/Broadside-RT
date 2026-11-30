@@ -117,6 +117,7 @@ fn next_asking() -> u64 {
 /// submitting thread (i7-13700K, the office and the boat of the opening;
 /// the time follows the megabytes, not the number of askings), to find the
 /// few pages `crate::memory` itself had just written.
+#[cfg(test)]
 static OWNED: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 
 /// Whether memory of ours is taken out of the kernel's askings when its
@@ -153,9 +154,16 @@ pub(crate) fn disown(start: usize) {
 }
 
 /// Whether the pages `[first, last)` lie in one range that is [`own`]ed.
+#[cfg(test)]
 fn owned(first: usize, last: usize) -> bool {
     let owned = OWNED.read().unwrap_or_else(|e| e.into_inner());
     owned.iter().any(|&(a, b)| a <= first && last <= b)
+}
+
+// Production has no arena owner that reports every write yet (see owned_on).
+#[cfg(not(test))]
+fn owned(_first: usize, _last: usize) -> bool {
+    false
 }
 
 /// The owner of memory wrote `[at, at + len)` of it: noted as a write found
@@ -706,6 +714,45 @@ const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
+fn query_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| std::env::var("VICTORY_WATCH_THREADS").ok()
+        .and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).clamp(1, 8))
+}
+
+type WatchBatch = (Vec<(usize, usize)>, Vec<(usize, u16)>);
+
+/// The caller already holds every queried page until the results reach the
+/// journal. Only disjoint intervals may reset write-watch bits concurrently.
+fn query_batches<T: Sync>(runs: &[T], disjoint: bool, query: impl Fn(&T, &mut WatchBatch) + Sync) -> WatchBatch {
+    let mut combined = WatchBatch::default();
+    let threads = query_threads();
+    if threads == 1 || !disjoint || runs.len() < 3 {
+        for run in runs {
+            query(run, &mut combined);
+        }
+        return combined;
+    }
+    let results: Vec<std::sync::OnceLock<WatchBatch>> = (0..runs.len()).map(|_| Default::default()).collect();
+    let measured = IN_ASK_ONCE.with(|flag| flag.get());
+    crate::land::each_watch(threads, runs.len(), &|i| {
+        let mut batch = WatchBatch::default();
+        IN_ASK_ONCE.with(|flag| {
+            let previous = flag.replace(measured);
+            query(&runs[i], &mut batch);
+            flag.set(previous);
+        });
+        let _ = results[i].set(batch);
+    });
+    for result in results {
+        let (ranges, pages) = result.into_inner().expect("every write-watch query completed");
+        combined.0.extend(ranges);
+        combined.1.extend(pages);
+    }
+    combined
+}
+
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -751,10 +798,10 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     // Those pages held ([`hold_pages`]) until the answers are in the journal.
     let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
-    for &(i, k, ..) in &runs {
-        ask_run(&pieces[i..k], &mut asked, &mut written);
-    }
+    let disjoint = runs.windows(2).all(|r| r[0].3 <= r[1].2);
+    let (mut asked, written) = query_batches(&runs, disjoint, |&(i, k, ..), (asked, written)| {
+        ask_run(&pieces[i..k], asked, written);
+    });
     note_hot(&written);
     // The journal keeps its list in order, runs that touch or overlap as
     // one (`ask_run` gives a run for each half of a refused asking, and a
@@ -981,6 +1028,11 @@ pub(crate) fn ask_line(frames: f64) {
     }
     let frames = frames.max(1.0);
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
+    if query_threads() > 1 {
+        tracing::info!("parallel write-watch queries per frame: {:.0} askings in {:.2} ms elapsed, {:.2} ms across {:.0} kernel calls, {:.0} pages written",
+            calls as f64 / frames, ms(total), ms(kernel), kernel_calls as f64 / frames, pages as f64 / frames);
+        return;
+    }
     tracing::info!(
         "asking once per submission, per frame: {:.0} askings in {:.2} ms, of which {:.2} ms in {:.0} kernel calls ({:.0} pages of 4 KiB found written) and {:.2} ms elsewhere (the ranges held, the journal's locks, noting the answer)",
         calls as f64 / frames,
@@ -1153,24 +1205,32 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // here, once; what is not write-watched stays with `writes`.
     // (Those held, and no others: a range's bits found since are no reason
     // to ask about a range not held.)
-    let mut written = Vec::new();
-    let mut added = Vec::new();
+    let mut batches = Vec::with_capacity(alone.len());
+    let mut remaining = pieces.as_slice();
     for (first, last) in alone {
+        let count = remaining.partition_point(|&(a, _)| a < last);
+        let (run, tail) = remaining.split_at(count);
+        remaining = tail;
+        batches.push((first, last, run));
+    }
+    let (added, written) = query_batches(&batches, true, |&(first, last, run), (added, written)| {
         if let Some(pages) = kernel_written(first, last) {
             written.extend(pages);
             added.push((first, last));
-            continue;
+            return;
         }
         // Not one write-watched reservation: ask each piece on its own.
-        for &(a, b) in pieces.iter().filter(|&&(a, b)| first <= a && b <= last) {
-            if !added.iter().any(|&(x, y)| x <= a && b <= y)
-                && let Some(pages) = kernel_written(a, b)
-            {
+        let mut covered_until = first;
+        for &(a, b) in run {
+            // Every successful earlier piece in this run starts at or before a.
+            // The greatest of their ends suffices to test for full containment.
+            if b > covered_until && let Some(pages) = kernel_written(a, b) {
                 written.extend(pages);
                 added.push((a, b));
+                covered_until = b;
             }
         }
-    }
+    });
     // Each put at its place in the list, as one with what it touches.
     for (first, last) in added {
         ahead_add(&mut ahead, first, last);
@@ -1477,7 +1537,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // now on. (The range is still held: no other asking of any of it came
     // between.)
     if guards_asked && light() {
-        publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+        publish(&pages);
     }
     Some(answer)
 }
@@ -2180,9 +2240,9 @@ pub(crate) fn opened_for_writing(at: usize) {
 }
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
-fn publish(pages: &[usize]) {
+fn publish(pages: &[(usize, u16)]) {
     let g = guards();
-    for &page in pages {
+    for &(page, _) in pages {
         if (g.clean.contains(page) || g.held.contains(page)) && !unsettled(page, page + 1) {
             PUBLISHED.set(page);
             // (Put there since, or opened by a fault since: whoever did

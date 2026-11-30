@@ -6747,15 +6747,51 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            let batch_listed = list_views && crate::asked_for!("VICTORY_TABLE_BATCH");
+            // Non-shared fresh dynamic tables only (`VICTORY_SHARED_TABLES` off):
+            // each unique view's COM reference is held once on `list` through its
+            // final fence rather than cloned and retired per dynamic slot.
+            let list_lifetime = (!shared_tables() && crate::descriptor::host::list_slot_lifetime()).then_some(list);
+            let mut copied_to = 0;
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
+                if k < copied_to {
+                    continue;
+                }
+                if batch_listed {
+                    let count = host.copy_ready_listed(recording, table, first, k, n, list_lifetime, |entry, listed| {
+                        let kind = group.entry(entry).map(|u| u.kind)
+                            .or_else(|| selected.binary_search(&entry).ok().and(listed.kind));
+                        let tested = TESTED_DEPTH.get();
+                        if kind.is_some() && (kind != Some(ResourceType::Srv)
+                            || listed.ready.0 != list.epoch() || listed.ready.1 != tested.0)
+                        {
+                            return false;
+                        }
+                        if let Some(title) = title_first && listed.texture
+                            && (listed.tabled != Some((title + entry, kind.is_some()))
+                                || (crate::descriptor::host::tabled_reread() && kind.is_some()
+                                    && host.texture_slot_queued(title + entry)))
+                        {
+                            return false;
+                        }
+                        if kind.is_some() && listed.ready.2 {
+                            TESTED_DEPTH.set((tested.0, true));
+                        }
+                        true
+                    });
+                    if count != 0 {
+                        copied_to = k + count;
+                        continue;
+                    }
+                }
                 let index = first + k;
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(recording, words, index, list_lifetime)
                 {
                     let kind = group
                         .entry(k)
@@ -6807,9 +6843,13 @@ impl State {
                         // One lookup of the copy for both switches (each
                         // lookup takes the copies' map locks, and this runs
                         // for every table constant buffer of every draw).
-                        let found = (crate::port_cbv::in_place_on() || crate::port_cbv::card_on())
+                        let census = crate::port_cbv::census() && victory_shader::emit::raw_views() == 0;
+                        let found = (crate::port_cbv::in_place_on() || crate::port_cbv::card_on() || census)
                             .then(|| crate::shadow::find(address, u64::from(size)))
                             .flatten();
+                        if census && let Some(s) = found.as_ref().filter(|s| s.in_place()) {
+                            crate::port_cbv::count_hardware(s.gpu(address), size, s.left(address));
+                        }
                         // How the in-place case ended, counted below only if
                         // the buffer is not read from the card either:
                         // `None` it was not asked or it was in place and

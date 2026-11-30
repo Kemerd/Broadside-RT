@@ -125,8 +125,12 @@ pub(super) fn pass(host: &Host) -> Option<&'static Pass> {
 }
 
 fn make_pass(device: &ID3D12Device) -> Option<Pass> {
+    make_compute_pass(device, SCATTER, "victory: changed words sent to the card")
+}
+
+pub(super) fn make_compute_pass(device: &ID3D12Device, source: &str, label: &'static str) -> Option<Pass> {
     let code = compile(
-        SCATTER,
+        source,
         windows::core::s!("main"),
         windows::core::s!("cs_5_1"),
     )
@@ -145,7 +149,7 @@ fn make_pass(device: &ID3D12Device) -> Option<Pass> {
                 ..Default::default()
             })
             .ok()?;
-        name(&pso, || "victory: changed words sent to the card".into());
+        name(&pso, || label.into());
         Some(Pass { root, pso })
     }
 }
