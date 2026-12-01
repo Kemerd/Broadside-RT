@@ -68,6 +68,42 @@ The full line is `D3D12 XDXR Error: Failed to allocate upload buffer`. Fixed
 in v2026.11.27.4: the exe now reserves the memory range the game's ray
 tracing needs as soon as it starts. Update to the latest release.
 
+### The title stops at `+0x1e6c284` with DLSS on
+
+The log has `XMemVirtualAlloc refused size=6538919936` just before. Other blocks
+took so much of the address range the title's memory is kept in (4 GB to
+128 GB) that its 6.2 GB reservation had no gap (#15). Two switches deal with
+that. Set them with `--set` (a variable set in a command prompt is cleared at
+the start):
+
+| Switch | Default | What it does |
+|---|---|---|
+| `VICTORY_TITLE_ROOM_MB` | `6400` | Only with DLSS or DLSS frame generation asked for: holds that many MB of the range before Streamline loads, and hands them to the title's big reservation. Given back if Streamline does not load or anything else of the title's, or an arena shaders read by address, has no place. `0`: none held. |
+| `VICTORY_TITLE_WIDE_FALLBACK` | on | A reservation that still has no gap is placed above 128 GB instead of being refused. `0`: refused, as in tests 13 and 14. |
+
+**Known risk of the second one:** shaders that read memory by address have no
+entry for anything above 128 GB and read zeros there. The title maps memory its
+shaders read into such reservations, so things can be missing or drawn wrong
+(vehicle panels and faces were, #218). The first switch is there so
+that this is rarely needed. Its own risk: the range is too full for everything, so
+what used to take the room has to go elsewhere, and that has not been tried in a
+run of the title. If DLSS does not come up, try
+`--set VICTORY_TITLE_ROOM_MB=0`.
+
+What the log says:
+
+- `the title's big reservation placed in the room held below 2^37`: good,
+  nothing is above 128 GB;
+- `the title's reservation was placed above the by-address directory's reach
+  (2^37)`: the fallback was used, and the risk above applies;
+- `the address window of the title's memory: what appeared since the last step`:
+  which blocks came as Streamline and the graphics device were made. Please
+  attach the log to #15 either way.
+
+A reservation of 64 MB or more that the range has no gap for is no longer asked
+of Windows at all: on Windows 11 build 26300 that search can loop in the kernel
+without end, in a process that only a restart of the PC ends.
+
 ### GTX 10 or GTX 16 series card
 
 The log shows `mesh shader support mesh=false`, or a bindless compute shader
