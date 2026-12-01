@@ -58,6 +58,10 @@ pub const DLSSD_OPTIMAL_SETTINGS: StructType =
 pub const DLSSD_STATE: StructType = guid(0x7187_3c14, 0xf8ca, 0x4767, [0x9e, 0xaf, 0x3b, 0x43, 0x93, 0xea, 0x98, 0xfa]);
 pub const DLSSG_OPTIONS: StructType = guid(0xfac5_f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]);
 pub const DLSSG_STATE: StructType = guid(0xcc8a_c8e1, 0xa179, 0x44f5, [0x97, 0xfa, 0xe7, 0x41, 0x12, 0xf9, 0xbc, 0x61]);
+// the neural rendering (sl.dlss_nr.dll) options id: its header is not in the SDK; this is the id
+// the plugin itself stores beside the viewport handle, and the one its SetOptions entry reads.
+pub const DLSSNR_OPTIONS: StructType =
+    guid(0x29df_dfe0, 0x273a, 0x4e72, [0xb4, 0x92, 0x2d, 0xc8, 0x23, 0xd5, 0xb1, 0xad]);
 pub const REFLEX_OPTIONS: StructType = guid(0xf03a_f81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]);
 pub const REFLEX_REPORT: StructType = guid(0x0d56_9b37, 0xa1c8, 0x4453, [0xbe, 0x4d, 0x40, 0xf4, 0xde, 0x57, 0x95, 0x2b]);
 pub const REFLEX_REPORT2: StructType = guid(0x68bb_0632, 0x5e1c, 0x402b, [0x89, 0x9d, 0xb4, 0x9f, 0x63, 0x3c, 0x56, 0xc2]);
@@ -588,6 +592,56 @@ impl Default for DlssdState {
     }
 }
 
+/// `sl::DLSSNROptions` (neural rendering's options), the second argument of the
+/// one plugin function `slGetFeatureFunction` resolves for feature 1004.
+///
+/// Its header is not in the SDK, so the id and the field layout are worked out
+/// from the plugin rather than a public header: the id above is the guid the
+/// plugin stores beside the viewport handle and its `slDLSSNRSetOptions` entry
+/// reads, and the layout below is the binary order the plugin reads (a natural
+/// `repr(C)`, 72 bytes: a mode, then four strengths, a style, a preset, the
+/// auto-mask flag and a performance mode). Every default below is the neutral
+/// value the plugin names — `mode` 1 is what reads as "on": with mode 0 the
+/// setter answers `missing input parameter` (there is nothing to set), so a
+/// zeroed block is not a valid default. The strengths at 1.0 leave the model,
+/// tone and structure at Streamline's own; the model scale and foveation the
+/// feature can also drive are left at their defaults (not part of this block).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DlssnrOptions {
+    pub base: BaseStructure,
+    pub mode: u32,
+    pub intensity: f32,
+    pub local_tone_strength: f32,
+    pub local_structure_strength: f32,
+    pub global_tone_strength: f32,
+    pub style: u32,
+    pub preset: u32,
+    pub use_auto_mask: u8,
+    pub skin_structure_strength: f32,
+    pub performance_mode: u32,
+}
+
+impl Default for DlssnrOptions {
+    fn default() -> Self {
+        DlssnrOptions {
+            base: BaseStructure::new(DLSSNR_OPTIONS, 3),
+            mode: 1,
+            intensity: 1.0,
+            local_tone_strength: 1.0,
+            local_structure_strength: 1.0,
+            global_tone_strength: 1.0,
+            style: 0,
+            preset: 0,
+            use_auto_mask: TRUE,
+            skin_structure_strength: 1.0,
+            performance_mode: 3,
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<DlssnrOptions>() == 0x48);
+
 /// `sl::DLSSOptimalSettings`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -845,6 +899,9 @@ pub type SlDlssdSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const 
 pub type SlDlssdGetState = unsafe extern "C" fn(*const ViewportHandle, *mut DlssdState) -> i32;
 pub type SlDlssgSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssgOptions) -> i32;
 pub type SlDlssgGetState = unsafe extern "C" fn(*const ViewportHandle, *mut DlssgState, *const DlssgOptions) -> i32;
+/// The one function the neural rendering plugin answers to (`slGetFeatureFunction`
+/// resolves only this name for feature 1004); its options header is not public.
+pub type SlDlssnrSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssnrOptions) -> i32;
 pub type SlReflexSetOptions = unsafe extern "C" fn(*const ReflexOptions) -> i32;
 pub type SlReflexSleep = unsafe extern "C" fn(*const FrameToken) -> i32;
 pub type SlReflexGetState = unsafe extern "C" fn(*mut ReflexState) -> i32;

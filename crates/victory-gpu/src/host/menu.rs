@@ -765,8 +765,8 @@ fn about_item(var: &str) -> [&'static str; 3] {
         ],
         "VICTORY_DLSS_NR" => [
             "DLSS 5 NEURAL RENDERING: WHERE NVIDIA SUPPORTS IT THE",
-            "FRAME IS UPLIFTED AND DRAWN AT ITS DEFAULT MODEL (THE",
-            "OPTIONS ARE NOT PUBLIC YET). NEEDS DLSS ON.",
+            "FRAME IS UPLIFTED AND DRAWN AT ITS DEFAULT MODEL.",
+            "NEEDS DLSS ON.",
         ],
         "VICTORY_RR_PRESET" => [
             "THE MODEL RAY RECONSTRUCTION RUNS. F IS THE NEWEST AND",

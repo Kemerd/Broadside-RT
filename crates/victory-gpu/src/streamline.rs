@@ -361,6 +361,9 @@ struct Functions {
     dlssd_get_state: Option<abi::SlDlssdGetState>,
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
+    /// Neural rendering's one plugin function (`slDLSSNRSetOptions`): set with
+    /// the defaults before its evaluate, or the plugin answers `missing constants`.
+    nr_set_options: Option<abi::SlDlssnrSetOptions>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
     /// Looked up with `VICTORY_REFLEX` only.
@@ -2003,11 +2006,18 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         );
         log_version(sl, abi::FEATURE_DLSS_RR, "DLSS Ray Reconstruction");
     }
-    // Neural rendering: only its version is asked, by Streamline's own function. No function of
-    // the plugin is bound: no public header names one (the options header is not public), and a name
-    // that is not in a public header does not go in this code.
+    // Neural rendering: its version is asked, by Streamline's own function. Its options header is
+    // not public, but `slGetFeatureFunction` resolves the functions the feature answers to by name
+    // (the way the super resolution and ray reconstruction setters are fetched). The neural plugin
+    // answers exactly one name; bind its options setter, whose defaults switch the feature on, so
+    // the evaluate below records instead of answering `missing constants`.
     if plan.nr.as_ref().is_some_and(|n| n.supported) {
         log_version(sl, abi::FEATURE_DLSS_NR, "DLSS Neural Rendering");
+        functions.nr_set_options = f!(
+            abi::FEATURE_DLSS_NR,
+            c"slDLSSNRSetOptions",
+            abi::SlDlssnrSetOptions
+        );
     }
     let mut queue = None;
     // Whether Reflex's options were set (they are set once).
@@ -3983,15 +3993,25 @@ fn record_selected(
     // place: tag 71 aliases tag 70 (the SDK's own in-place uplift), so the neural result lands in the
     // buffer the present already shows and nothing else has to be rewired. It runs only with the
     // switch on and Streamline's support yes; any other answer leaves this frame to super resolution
-    // alone, exactly as if neural rendering had not been mentioned. The private options (the model,
-    // structure and tone intensity) stay at Streamline's defaults: their header is not public.
+    // alone, exactly as if neural rendering had not been mentioned. The model, structure and tone
+    // are left at Streamline's own: its options are filled at their defaults (below), not tuned.
     if code == 0 && plan.asked.nr && plan.nr.as_ref().is_some_and(|n| n.supported) {
-        // Streamline answers feature 1004's evaluate `missing constants` unless this frame's camera
-        // constants are set in the neural pass too: its context starts without them, unlike super
-        // resolution's. Set them again for this feature, then issue the evaluate.
-        let const_code = unsafe { (sl.set_constants)(&constants, token.token, &viewport) };
-        if const_code != 0 {
-            once!(warn, const_code, "DLSS Neural Rendering: slSetConstants for its context answered {} ({const_code}); its evaluate is tried regardless", abi::result_name(const_code));
+        // The neural feature answers its evaluate `missing constants` until its options have been
+        // set for this viewport; slDLSSNRSetOptions is the one function the plugin exposes. Its
+        // options struct is not in a public header; it is the block the plugin reads (`mode` 1 to
+        // switch it on, the strengths at their defaults), filled and handed over here.
+        if let Some(set_nr_options) = functions.nr_set_options {
+            let o = abi::DlssnrOptions::default();
+            // SAFETY: a default-filled options block for our viewport.
+            let nr_opt_code = unsafe { set_nr_options(&viewport, &o) };
+            if nr_opt_code != 0 {
+                once!(
+                    warn,
+                    nr_opt_code,
+                    "DLSS Neural Rendering: slDLSSNRSetOptions answered {} ({nr_opt_code})",
+                    abi::result_name(nr_opt_code)
+                );
+            }
         }
         let mut nr_resources: Vec<(abi::Resource, u32, [u32; 2])> = Vec::new();
         // the colour this pass wrote, in and out at the display size (71 aliases 70)

@@ -14,12 +14,15 @@
 //! (its OS and driver minimums included) and the buffer tags it says are
 //! required are what this module reports.
 //!
-//! What is not public: the options structure, the per-parameter options, the
-//! presets and the programming guide. The evaluate is made at the model
-//! Streamline defaults to; the plugin's options setter is not bound, because no
-//! public header names it and a name that is not in a public header does not go
-//! in this code. What this module does is take stock, so that the log and
-//! `victory upscaler-check` read as a checklist on the day the header arrives:
+//! What is not public: the options structure's header, the per-parameter
+//! options, the presets and the programming guide. The one function the plugin
+//! answers to (`slDLSSNRSetOptions`) is bound by the name the feature resolves,
+//! not one from a header, and its option block — the struct id the plugin stores
+//! and the field order it reads, worked out from the plugin rather than a header
+//! — is filled with the neutral defaults that switch the feature on (`mode` 1)
+//! and leave the model, tone and structure at Streamline's own. What this module
+//! does is take stock, so that the log and `victory upscaler-check` read as a
+//! checklist:
 //!
 //! - the plugin and the model are NVIDIA's files, supplied outside this
 //!   repository and never fetched by this project; they are looked for in the
@@ -222,7 +225,7 @@ pub(super) fn check_lines(status: &Status) -> Vec<String> {
     {
         lines.push("  a HashMismatch means the file was changed after NVIDIA signed it and NVIDIA's loader refuses it: not a card or driver answer".into());
     }
-    lines.push("  the evaluate is made with the public buffer tags at Streamline's default model; its options header is still private".into());
+    lines.push("  the evaluate is made with the public buffer tags, on the options block the plugin's own setter takes at their defaults".into());
     lines
 }
 
