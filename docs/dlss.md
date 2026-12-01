@@ -109,7 +109,7 @@ the logs and what to include.
 | `VICTORY_FRAMEGEN` | `1` | off | DLSS Frame Generation on our present; needs `VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1` (the line of submissions) |
 | `VICTORY_DLSS_RR` | `1` | on with DLSS in `victory play` and `PLAY.cmd` (`0` off); the layer alone: off unless `1` | DLSS Ray Reconstruction in place of Super Resolution: its plugin is loaded beside DLSS and checked, and it draws wherever the title's G-buffer is found and converted that frame, once the survey (`VICTORY_RR_SURVEY`) has confirmed the reading; Super Resolution takes every other upscaling (see "Ray Reconstruction"); needs `VICTORY_DLSS=1` (without it a warning and no change); the launcher fetches its two files ("Setup"); F1 item "RAY RECONSTRUCTION" (off is saved as `0`), `victory play --no-ray-reconstruction` (`--ray-reconstruction` is still accepted and changes nothing), applied at the next start |
 | `VICTORY_RR_PRESET` | `default`, `d`, `e`, `f` | `default` (NGX picks F) | the Ray Reconstruction model for every mode: D, E and F are its transformer models, F the newest; any other value leaves Ray Reconstruction off for the run with a warning while the rest of DLSS runs; F1 item "RAY RECONSTRUCTION MODEL", applied at the next start |
-| `VICTORY_DLSS_NR` | `1` | off | DLSS Neural Rendering (Streamline feature 1004): its feature is added to those Streamline loads beside Ray Reconstruction's, support, the requirements Streamline states and the buffer tags it says are required are logged, and the plugin and the model are looked for in the Streamline folder and their signatures checked; nothing is drawn by it, because its options header is not public (see "Neural rendering"); needs `VICTORY_DLSS=1` (without it a warning and no change); F1 item "NEURAL RENDERING (OPTIONS PRIVATE)", applied at the next start |
+| `VICTORY_DLSS_NR` | `1` | off | DLSS Neural Rendering (Streamline feature 1004): its feature is added to those Streamline loads beside Ray Reconstruction's, support, the requirements Streamline states and the buffer tags it says are required are logged, and the plugin and the model are looked for in the Streamline folder and their signatures checked; where Streamline says the feature is supported it draws, as an in-place uplift of the frame the upscaler wrote, at NVIDIA's default model because its options header is still private (see "Neural rendering"); needs `VICTORY_DLSS=1` (without it a warning and no change); F1 item "NEURAL RENDERING (DLSS 5)", applied at the next start |
 | `VICTORY_RR_SPECULAR_MOTION` | `0` | on | `0`: the title's motion vectors are not tagged a second time as Ray Reconstruction's specular motion vectors (by default they are, when they are render-size; see "What Ray Reconstruction is given"); no F1 item |
 | `VICTORY_RR_SURVEY` | `0`, or an upscaling number | `60` | the survey of the G-buffer reading: its first sample is taken at the n-th upscaling with a G-buffer; `0`: no survey, the reading is trusted and Ray Reconstruction draws at once; another value warns and means 60; diagnostics, no F1 item |
 | `VICTORY_RR_NORMALS` | `oct24`, `octahedral`, `xyz` (`view-xyz` and `world-xyz` mean `xyz`) | `oct24` | the layout of the normals target: `oct24` the title's (g, b, a one 24-bit word holding a 12-bit octahedral pair), `octahedral` an 8-bit pair * 0.5 + 0.5 in rg, `xyz` rgb as xyz * 0.5 + 0.5; the normal is passed on in the space it is stored in; read once; needs `VICTORY_DLSS_RR`; no F1 item |
@@ -839,8 +839,9 @@ Ray Reconstruction drawing").
 ## DLSS 5 (3D-guided neural rendering)
 
 The layer has a switch for the feature's plugin since the section "Neural rendering"
-below; it draws nothing with it. The rest of this section is the picture of 28
-November 2026 and is kept as it was.
+below; where NVIDIA reports the feature supported, the switch makes the layer evaluate
+it and draw the frame through it, at NVIDIA's default model. The rest of this section
+is the picture of 28 November 2026 and is kept as it was.
 
 Not in this layer, and nothing here is labelled DLSS 5. What NVIDIA has
 shipped, what an application like this one can get, and what the layer runs
@@ -952,7 +953,8 @@ anything of the feature: the only match is the changelog.
 
 `VICTORY_DLSS_NR=1` (with `VICTORY_DLSS=1`; without it a warning and the
 switch stays off) takes stock of DLSS Neural Rendering, Streamline feature
-1004. It is off by default, it draws nothing, and with it unset the layer
+1004. It is off by default; where NVIDIA supports the feature it is drawn through at its
+default model, and with it unset the layer
 does what it did before it existed: no feature is added to the list handed to
 Streamline, no buffer is made, and at most one line is logged.
 

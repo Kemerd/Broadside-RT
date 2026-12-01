@@ -1,20 +1,25 @@
 //! DLSS Neural Rendering, as far as what is public goes (`VICTORY_DLSS_NR=1`).
 //!
 //! What is public: Streamline's header names the feature (`kFeatureDLSS_NR`,
-//! 1004) and three buffer types (70, 71 and 72: the colour in, the colour out,
-//! an optional control mask; [`super::abi`] has them). Streamline's own
-//! functions answer for the feature once its plugin loads
-//! (`slGetFeatureRequirements`, `slIsFeatureSupported`), and the support
-//! answer, the requirements Streamline states (its OS and driver minimums
-//! included) and the buffer tags it says are required are what this module
-//! reports.
+//! 1004) and the buffer types it works on (the uplift colour in and out, 70 and
+//! 71, and an optional control mask, 72; [`super::abi`] has them). The feature's
+//! required buffers are named by Streamline itself when it is asked
+//! (`slGetFeatureRequirements` for 1004 answers colour, motion vectors and
+//! depth), and all of those are public buffer tags the upscaler already builds.
+//! So the evaluate itself is public and is made — in [`super`], as an uplift on
+//! the colour super resolution or ray reconstruction wrote for the frame — and
+//! neural rendering draws, at Streamline's default model. Streamline's own
+//! answers for the feature once its plugin loads (`slGetFeatureRequirements`,
+//! `slIsFeatureSupported`), and the support answer, the requirements it states
+//! (its OS and driver minimums included) and the buffer tags it says are
+//! required are what this module reports.
 //!
-//! What is not public: the options structure, the evaluate parameters, the
-//! presets and the programming guide. So no evaluate call is made and no
-//! function pointer of the plugin is bound: no public header names one, and a
-//! name that is not in a public header does not go in this code. What this
-//! module does is take stock, so that the log reads as a checklist on the day
-//! the header arrives:
+//! What is not public: the options structure, the per-parameter options, the
+//! presets and the programming guide. The evaluate is made at the model
+//! Streamline defaults to; the plugin's options setter is not bound, because no
+//! public header names it and a name that is not in a public header does not go
+//! in this code. What this module does is take stock, so that the log and
+//! `victory upscaler-check` read as a checklist on the day the header arrives:
 //!
 //! - the plugin and the model are NVIDIA's files, supplied outside this
 //!   repository and never fetched by this project; they are looked for in the
@@ -22,13 +27,12 @@
 //! - each one found has its Authenticode signature checked. A file whose
 //!   digest no longer matches its signature (`HashMismatch`: rebuilt after it
 //!   was signed) is refused by NVIDIA's own loader, which is a different story
-//!   from "not supported on this GPU", and is said apart from it;
-//! - [`evaluate`] says what is present and what is missing, once, and fails.
+//!   from "not supported on this GPU", and is said apart from it.
 //!
-//! Know your copies: nothing here touches a frame. The files are read by the
-//! signature check at the start (the model is large; the check runs once, only
-//! with the switch on, from the thread that starts Streamline), and the
-//! evaluate hook reads a structure that was filled at the start.
+//! Know your copies: nothing in this module touches a frame. The files are read
+//! only by the signature check at the start (the model is large; the check runs
+//! once, only with the switch on, from the thread that starts Streamline). The
+//! per-frame neural evaluate is in [`super`], beside super resolution's own.
 
 use std::path::Path;
 
@@ -186,40 +190,6 @@ pub(super) fn log_files(dir: &Path, parts: &[Part; 2]) {
     );
 }
 
-/// The evaluate call, which is not made: the options header
-/// is not public, so there is no options structure to fill
-/// and no evaluate parameter to name. Fails with that reason, and says once
-/// what is present and what is missing, so that the log is the checklist on
-/// the day the header lands. Called where the feature for an upscale is
-/// chosen: neural rendering is its own feature id on the same viewport, not
-/// another Ray Reconstruction. Any thread that records an upscale.
-pub(super) fn evaluate(status: &Status) -> Result<(), String> {
-    once!(
-        info,
-        supported = status.supported,
-        "DLSS Neural Rendering: asked for, nothing drawn by it yet. Present: {}. Missing: neural rendering's options header \
-         (the options structure, the evaluate parameters, the presets) and its programming guide, which are not public; \
-         buffer types 70, 71 and 72 are declared and no tags are made for them until then",
-        present_text(status)
-    );
-    Err("neural rendering's options are not public yet (needs the options header)".into())
-}
-
-/// What is there, in a few words, for [`evaluate`]'s line.
-fn present_text(status: &Status) -> String {
-    let parts: Vec<String> = status.parts.iter().map(Part::line).collect();
-    format!(
-        "{}; {}; Streamline says feature 1004 is {}",
-        parts[0],
-        parts[1],
-        if status.supported {
-            "supported here"
-        } else {
-            "not supported here"
-        }
-    )
-}
-
 /// The lines `victory upscaler-check` prints for neural rendering: whether
 /// Streamline supports it here, the requirements it states (OS and driver
 /// minimums included), the tags it says are required, and each file with its
@@ -252,7 +222,7 @@ pub(super) fn check_lines(status: &Status) -> Vec<String> {
     {
         lines.push("  a HashMismatch means the file was changed after NVIDIA signed it and NVIDIA's loader refuses it: not a card or driver answer".into());
     }
-    lines.push("  no evaluate call is made: the options header is not public".into());
+    lines.push("  the evaluate is made with the public buffer tags at Streamline's default model; its options header is still private".into());
     lines
 }
 
@@ -337,7 +307,7 @@ mod tests {
         );
         assert!(text.contains("nvngx_dlssnr.dll not found"), "{text}");
         assert!(
-            text.contains("no evaluate call is made: the options header is not public"),
+            text.contains("evaluate is made with the public buffer tags"),
             "{text}"
         );
         // a missing answer is not "none named"
@@ -360,9 +330,7 @@ mod tests {
                 )
                 .contains("required buffer tags: none named")
         );
-        let status = silent;
-        // the evaluate call never succeeds, and says why
-        assert!(evaluate(&status).unwrap_err().contains("not public yet"));
+        let _ = silent;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
