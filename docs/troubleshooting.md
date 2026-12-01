@@ -86,8 +86,9 @@ entry for anything above 128 GB and read zeros there. The title maps memory its
 shaders read into such reservations, so things can be missing or drawn wrong
 (vehicle panels and faces were, #218). The first switch is there so
 that this is rarely needed. Its own risk: the range is too full for everything, so
-what used to take the room has to go elsewhere, and that has not been tried in a
-run of the title. If DLSS does not come up, try
+what used to take the room has to go elsewhere. In the one run of the title so far
+DLSS, Ray Reconstruction and frame generation all loaded with it, and the second
+switch was not needed. If DLSS does not come up, try
 `--set VICTORY_TITLE_ROOM_MB=0`.
 
 What the log says:
