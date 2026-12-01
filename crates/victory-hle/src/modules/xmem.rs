@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -40,6 +40,9 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
+
+mod room;
+pub use room::{hold_title_room, streamline_loaded};
 
 const MIB: usize = 1 << 20;
 
@@ -155,14 +158,45 @@ const TITLE_TOP_BITS: u32 = 37;
 /// the title's BVH builder refuses one above; the title asks for its GPU heap
 /// with no field). Decision 0001.
 fn address_range(flags: u64) -> (usize, usize) {
-    let bits = match (flags & ADDRESS_32BIT, flags >> 12 & 7) {
-        (0, 0) => 40,
-        (0, field) => 47 - field,
-        _ => return (0, u32::MAX as usize),
+    let Some(bits) = address_bits(flags) else {
+        return (0, u32::MAX as usize);
     };
     // Below the by-address directory's reach: the title's pools fit there
     // many times over, and shaders read nothing above it.
-    (1 << 32, (1 << bits.min(TITLE_TOP_BITS as u64)) - 1)
+    (1 << 32, (1 << bits.min(TITLE_TOP_BITS)) - 1)
+}
+
+/// The address bits of [`address_range`] before they are held below the
+/// by-address directory's reach; `None` for 32-bit memory.
+fn address_bits(flags: u64) -> Option<u32> {
+    match (flags & ADDRESS_32BIT, flags >> 12 & 7) {
+        (0, 0) => Some(40),
+        (0, field) => Some(47 - field as u32),
+        _ => None,
+    }
+}
+
+/// All the addresses XMem `flags` allow ([`address_range`] without its cap),
+/// for a reservation the capped window has no gap for; `None` for 32-bit
+/// memory, which is not capped.
+fn wide_range(flags: u64) -> Option<(usize, usize)> {
+    address_bits(flags).map(|bits| (1 << 32, (1 << bits) - 1))
+}
+
+/// `VICTORY_TITLE_WIDE_FALLBACK=0`: a reservation the window below 2^37 has no
+/// gap for is refused (and the title stops itself). On by default: it is
+/// tried once more over [`wide_range`]. Shaders that reach that memory by
+/// address read zeros there ([`TITLE_TOP_BITS`]): the title runs, with draws
+/// missing or wrong (#15, #218).
+fn wide_fallback() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TITLE_WIDE_FALLBACK").is_none_or(|v| v != "0"))
+}
+
+/// Whether a walk of the window found no gap as long as `asked`. A walk that
+/// found nothing at all could not be read and says nothing.
+fn no_gap(spans: &[Span], asked: usize) -> bool {
+    !spans.is_empty() && window_summary(spans, 0).largest_gap < asked
 }
 
 /// One run of address space the walk of [`report_window`] found: where it
@@ -269,6 +303,23 @@ fn mapped_name(base: usize) -> String {
     text.rsplit('\\').next().unwrap_or_default().to_string()
 }
 
+/// One of [`WindowSummary::biggest`] as a log line has it: base, MB, state,
+/// type and, for an image or a mapped file, its file name.
+fn holder(&(base, size, state, kind): &(usize, usize, u32, u32)) -> String {
+    let state = match state {
+        MEM_COMMIT => "committed",
+        MEM_RESERVE => "reserved",
+        _ => "other",
+    };
+    let (kind, name) = match kind {
+        MEM_IMAGE => ("image", mapped_name(base)),
+        MEM_MAPPED => ("mapped", mapped_name(base)),
+        MEM_PRIVATE => ("private", String::new()),
+        _ => ("other", String::new()),
+    };
+    format!("{base:#x} {} MB {state} {kind} {name}", size >> 20)
+}
+
 /// Said once, when the title's reservation of address space was refused with
 /// `error`: who holds the window the title's memory is kept in
 /// (`address_range`). Whether
@@ -288,24 +339,7 @@ fn report_window(low: usize, high: usize, asked: usize, error: &std::io::Error) 
         return;
     }
     let summary = window_summary(&spans, 8);
-    let holders: Vec<String> = summary
-        .biggest
-        .iter()
-        .map(|&(base, size, state, kind)| {
-            let state = match state {
-                MEM_COMMIT => "committed",
-                MEM_RESERVE => "reserved",
-                _ => "other",
-            };
-            let (kind, name) = match kind {
-                MEM_IMAGE => ("image", mapped_name(base)),
-                MEM_MAPPED => ("mapped", mapped_name(base)),
-                MEM_PRIVATE => ("private", String::new()),
-                _ => ("other", String::new()),
-            };
-            format!("{base:#x} {} MB {state} {kind} {name}", size >> 20)
-        })
-        .collect();
+    let holders: Vec<String> = summary.biggest.iter().map(holder).collect();
     // The text follows the numbers: only a window with no gap as long as the
     // request explains the refusal; a long enough gap means another cause
     // (the 2 MiB alignment asked for, a bad parameter, the system's limits).
@@ -347,6 +381,8 @@ pub extern "system" fn XMemVirtualAlloc(
             0
         },
     };
+    // (A pointer, as the calls below read it through `parameter`.)
+    let limits = &raw mut requirements;
     let asked = protect;
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
@@ -377,7 +413,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
-    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    parameter.Anonymous2.Pointer = limits.cast();
     // Address requirements apply to reservations at an address of our choice.
     let constrained = base.is_null();
     // A reservation can be watched at a title-chosen address too. Keep
@@ -410,17 +446,85 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
-    let mut at = allocate(kind);
+    // The title's big 64-bit placeholder goes where room was held for it.
+    let wants_room = constrained
+        && kind & (MEM_RESERVE_PLACEHOLDER | MEM_COMMIT) == MEM_RESERVE_PLACEHOLDER
+        && flags & ADDRESS_32BIT == 0;
+    // A big reservation the window has no gap for is not asked of the host: on
+    // Windows build 26300 such a search can spin in the kernel without end, in
+    // a process that then cannot be killed (seen in a probe of `VirtualAlloc2`
+    // alone, for some shapes of the window). The walk is made at
+    // the title's few asks of this kind only.
+    let commits = kind & MEM_COMMIT != 0;
+    let full = || {
+        wide_range(flags).is_some()
+            && constrained
+            && !commits
+            && size >= 64 * MIB
+            && no_gap(&walk_window(lowest, highest), size)
+    };
+    let mut full_now = false;
+    let mut at = match wants_room.then(|| room::take(size)).flatten() {
+        Some(at) => {
+            tracing::info!(
+                at = format_args!("{at:#x}"),
+                size,
+                "the title's big reservation placed in the room held below 2^37 (VICTORY_TITLE_ROOM_MB)"
+            );
+            room::step("the title's big reservation is placed");
+            at as *mut c_void
+        }
+        None => {
+            full_now = full();
+            if full_now { std::ptr::null_mut() } else { allocate(kind) }
+        }
+    };
+    let mut error = if full_now {
+        std::io::Error::from_raw_os_error(ERROR_NOT_ENOUGH_MEMORY as i32)
+    } else {
+        std::io::Error::last_os_error()
+    };
     if at.is_null() && watch_placement {
         // Keep the title's placement usable if the host refuses to watch it.
         kind &= !MEM_WRITE_WATCH;
         at = allocate(kind);
+        error = std::io::Error::last_os_error();
         if !at.is_null() {
             tracing::warn!(
                 size,
                 at = format_args!("{at:p}"),
                 "XMemVirtualAlloc placement taken unwatched"
             );
+        }
+    }
+    if at.is_null()
+        && constrained
+        && let Some((wide_lowest, wide_highest)) = wide_range(flags)
+    {
+        // First the room held for another reservation, if it still is.
+        if error.raw_os_error() != Some(ERROR_COMMITMENT_LIMIT as i32) && room::release() && !full() {
+            at = allocate(kind);
+            error = std::io::Error::last_os_error();
+        }
+        // Then, for address space alone, above the by-address directory's reach.
+        if at.is_null() && kind & MEM_COMMIT == 0 && wide_fallback() && no_gap(&walk_window(lowest, highest), size) {
+            report_window(lowest, highest, size, &error);
+            // SAFETY: `requirements`, which no call reads now.
+            unsafe {
+                (*limits).LowestStartingAddress = wide_lowest as *mut c_void;
+                (*limits).HighestEndingAddress = wide_highest as *mut c_void;
+            }
+            at = allocate(kind);
+            let wide_error = std::io::Error::last_os_error();
+            if at.is_null() {
+                error = wide_error;
+            } else if at as usize + size > 1 << TITLE_TOP_BITS {
+                tracing::warn!(
+                    at = format_args!("{:#x}", at as usize),
+                    size,
+                    "the title's reservation was placed above the by-address directory's reach (2^37): shaders that read it by address read zeros, draws may be missing or wrong (VICTORY_TITLE_WIDE_FALLBACK=0 refuses it instead)"
+                );
+            }
         }
     }
     if !at.is_null() && kind & MEM_WRITE_WATCH == 0 && size >= 1 << 20 {
@@ -439,7 +543,6 @@ pub extern "system" fn XMemVirtualAlloc(
         }
     }
     if at.is_null() {
-        let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
             commit_refused(size, "virtual memory", error);
         } else {
@@ -3993,6 +4096,81 @@ mod tests {
         }
         // 32-bit requests keep the low 4 GiB.
         assert_eq!(address_range(ADDRESS_32BIT), (0, u32::MAX as usize));
+    }
+
+    #[test]
+    fn the_wide_fallback_reaches_every_address_the_flags_allow() {
+        // No field is 40 bits, fields 1..=7 are 46 down to 40.
+        for (field, bits) in [(0u64, 40), (1, 46), (2, 45), (3, 44), (4, 43), (5, 42), (6, 41), (7, 40)] {
+            assert_eq!(wide_range(field << 12), Some((1 << 32, (1usize << bits) - 1)), "field {field}");
+        }
+        // The flags of the refused reservation.
+        assert_eq!(wide_range(0x23), Some((1 << 32, (1 << 40) - 1)));
+        // 32-bit memory never leaves the low 4 GiB.
+        assert_eq!(wide_range(ADDRESS_32BIT), None);
+        assert_eq!(wide_range(ADDRESS_32BIT | 3 << 12), None);
+    }
+
+    #[test]
+    fn the_wide_fallback_is_for_a_window_with_no_gap_long_enough() {
+        const G: usize = 1 << 30;
+        let span = |base, size, state| Span { base, size, state, kind: MEM_PRIVATE, allocation: base };
+        let full = [span(4 * G, 3 * G, MEM_FREE), span(7 * G, G, MEM_RESERVE), span(8 * G, 3 * G, MEM_FREE)];
+        // 6 GiB are free, not in one piece.
+        assert!(no_gap(&full, 6 * G));
+        assert!(no_gap(&full, 3 * G + 1));
+        assert!(!no_gap(&full, 3 * G));
+        // A window that could not be read is not known to be full.
+        assert!(!no_gap(&[], G));
+    }
+
+    #[test]
+    fn the_room_is_for_the_big_reservation_alone() {
+        assert_eq!(room::bytes(None), 6400 * MIB);
+        assert_eq!(room::bytes(Some(" 100 ")), 100 * MIB);
+        assert_eq!(room::bytes(Some("0")), 0);
+        assert_eq!(room::bytes(Some("much")), 6400 * MIB);
+        assert_eq!(room::bytes(Some("18446744073709551615")), 1 << TITLE_TOP_BITS);
+        let held = room::bytes(None);
+        assert!(room::is_for(6_538_919_936, held), "the reservation it is held for");
+        assert!(room::is_for(held, held));
+        assert!(!room::is_for(held + PAGE, held));
+        assert!(!room::is_for(held / 2, held));
+        assert!(!room::is_for(6_538_919_936 + 4096, held), "off the granularity");
+    }
+
+    /// The room is cut to the title's placeholder: that is a placeholder of
+    /// exactly its length, which the title can split and free, and the rest
+    /// of the room is not part of it.
+    #[test]
+    fn the_big_reservation_is_cut_from_the_room() {
+        let at = room::reserve(56 * MIB).expect("56 MiB of the window");
+        assert!(at.is_multiple_of(2 * MIB) && at + 56 * MIB <= (1 << TITLE_TOP_BITS) - PAGE);
+        let size = 40 * MIB;
+        *room::ROOM.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, 56 * MIB));
+        assert_eq!(room::take(MIB), None, "too small for the room");
+        let p = XMemVirtualAlloc(std::ptr::null_mut(), size, 0x42000, 0x23, PAGE_NOACCESS);
+        assert_eq!(p as usize, at);
+        assert!(room::ROOM.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        let there = query(p);
+        assert_eq!((there.host.State, there.host.AllocationBase, there.host.RegionSize), (MEM_RESERVE, p, size));
+        assert_ne!(title_virtual_free(p, MIB, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+        assert_ne!(title_virtual_free(p, 0, MEM_RELEASE), 0);
+        assert_ne!(title_virtual_free(p.wrapping_byte_add(MIB), 0, MEM_RELEASE), 0);
+
+        // Given back whole for a request the window refused, once.
+        let at = room::reserve(56 * MIB).expect("56 MiB of the window");
+        *room::ROOM.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, 56 * MIB));
+        assert!(room::release());
+        assert!(!room::release());
+    }
+
+    #[test]
+    fn a_step_names_what_is_new_or_grew() {
+        let held = |base, size| (base, size, MEM_RESERVE, MEM_PRIVATE);
+        let before = HashMap::from([(1 << 32, 10 * MIB), (2 << 32, 10 * MIB)]);
+        let now = [held(3 << 32, 64 * MIB), held(1 << 32, 74 * MIB), held(2 << 32, 73 * MIB), held(4 << 32, 63 * MIB)];
+        assert_eq!(room::appeared(&before, &now, 64 * MIB), vec![now[0], now[1]]);
     }
 
     #[test]

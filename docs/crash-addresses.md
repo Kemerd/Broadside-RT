@@ -97,6 +97,28 @@ that.
   `--set VICTORY_POKE=71b6340:1` sets the watchdog's quit flag (#1428).
 - **Reports:** #628, #846, #990, #1031, #1100, #1180, #1221, #1419.
 
+## `+0x1e6c284`: a 6.2 GB reservation refused, with DLSS
+
+- **What you see:** an `0x80000003` about two seconds into the start, at every
+  start with DLSS on and none with DLSS off. Just before it the play log has
+  `XMemVirtualAlloc refused size=6538919936` and `the address window of the
+  title's memory has no gap as long as the refused reservation`.
+- **What it is:** the title's own stop when that reservation returns null. Since
+  test 13 the title's memory is kept between 4 GB and 128 GB, where shaders that
+  read by address can reach it. In #15's log two blocks of 36 GB and 28 GB held
+  about half of that, and the longest gap left was 3.6 GB. They are there only
+  when DLSS is loaded. The 36 GB one comes while Streamline is given the device
+  (`slSetD3DDevice`); which library takes it is not known. Test 12 looked up to 1 TB,
+  and started.
+- **What to do:** take a build with `VICTORY_TITLE_ROOM_MB` and
+  `VICTORY_TITLE_WIDE_FALLBACK`, both on by default
+  ([what they do](troubleshooting.md#the-title-stops-at-0x1e6c284-with-dlss-on)).
+  On one PC that stopped there (RTX 4090, 32 GB, Windows 11 build 26300), the
+  first one was enough: the reservation landed below 128 GB, the longest gap
+  left was 24.3 GB (3.6 GB before), and the title ran for 4.5 minutes. If it
+  still stops there, add the play log to #15, or start with DLSS off.
+- **Reports:** #15.
+
 ## `+0x3e42541`: after the title screen
 
 - **What you see:** an `0x80000003` a few seconds after pressing A on the title
