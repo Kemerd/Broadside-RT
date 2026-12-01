@@ -1692,6 +1692,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         );
         return None;
     }
+    crate::window::step("Streamline has the device (slSetD3DDevice)");
     let function = |feature: u32, name: &CStr| -> Option<*mut c_void> {
         let mut f = std::ptr::null_mut();
         // SAFETY: a NUL-terminated name and an out pointer.
@@ -1816,6 +1817,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             ),
         }
     }
+    crate::window::step("Streamline's features are loaded");
     let _ = FUNCTIONS.set(functions);
     RR_READY.store(plan.rr && FUNCTIONS.get().is_some_and(|f| f.dlssd_optimal.is_some() && f.dlssd_set_options.is_some()), Release);
     if RR_READY.load(Acquire) {
