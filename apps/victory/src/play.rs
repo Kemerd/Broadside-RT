@@ -242,6 +242,12 @@ pub(crate) struct Play {
     /// `--set VICTORY_DLSS_RR=0` do the same.
     #[arg(long)]
     no_ray_reconstruction: bool,
+    /// DLSS 5 neural rendering on from the start (opt-in): after super resolution or
+    /// ray reconstruction wrote the frame's colour, the neural upscaler uplifts it in
+    /// place, at NVIDIA's default model. Needs DLSS on and a card NVIDIA supports; the
+    /// F1 menu's row switches it too, and `--set VICTORY_DLSS_NR=0` turns it off.
+    #[arg(long)]
+    neural_rendering: bool,
     /// DLSS frame generation on from the start: frames shown for each one
     /// rendered, 2 to 6. Without it, it is ready and the F1 menu switches it.
     #[arg(long, value_parser = clap::value_parser!(u32).range(2..=6))]
@@ -565,6 +571,11 @@ fn carried(o: &Play, res: &str, had: &[String]) -> String {
     if o.no_ray_reconstruction {
         line.push_str(" --no-ray-reconstruction");
     }
+    // Neural rendering is opt-in and off by default, so an on start hands it on; F1's row
+    // saved since goes over it (saved off, "0", over the option), as with the others.
+    if o.neural_rendering {
+        line.push_str(" --neural-rendering");
+    }
     if o.hdr {
         line.push_str(" --hdr");
     }
@@ -707,6 +718,12 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         // menu's file is the default and changes nothing, and `--set` (VICTORY_DLSS_RR=0
         // included) wins.
         set("VICTORY_DLSS_RR", if o.no_ray_reconstruction { "0" } else { "1" });
+        // Neural rendering is opt-in (unlike Ray Reconstruction): only asked for with
+        // DLSS on and `--neural-rendering` (or F1's row). Left out unless asked, so F1's
+        // row saved on goes over, and `--set` (VICTORY_DLSS_NR=0 included) wins.
+        if o.neural_rendering {
+            set("VICTORY_DLSS_NR", "1");
+        }
         if framegen {
             framegen_x = Some(times);
         } else if !o.no_framegen_ready {
@@ -2116,6 +2133,7 @@ WHY=the RAM or the card's memory could not be read
             dlss: "quality".to_owned(),
             ray_reconstruction: false,
             no_ray_reconstruction: false,
+            neural_rendering: false,
             framegen: None,
             framegen_ready: false,
             no_framegen_ready: false,
@@ -2411,6 +2429,36 @@ VICTORY_MENU_S_RES=360
         o.more = vec!["VICTORY_DLSS_RR=0".to_owned()];
         assert_eq!(rr(&o, "", Some(dir)).as_deref(), Some("0"));
         assert_eq!(rr(&o, "VICTORY_DLSS_RR=1\r\n", Some(dir)).as_deref(), Some("0"));
+    }
+
+    /// Neural rendering is opt-in and rides on DLSS: `--neural-rendering` asks for it
+    /// with DLSS on, the default asks nothing, and it goes nowhere without DLSS.
+    #[test]
+    fn neural_rendering_rides_on_dlss() {
+        let dir = Path::new("x");
+        let nr = |o: &Play, menu: &str, dir: Option<&Path>| {
+            settings(o, &parse_menu(menu), dir)
+                .0
+                .get("VICTORY_DLSS_NR")
+                .cloned()
+        };
+        let mut o = options();
+        // opt-in: not asked by default, asked with the option, only with a folder of files
+        assert_eq!(nr(&o, "", Some(dir)), None);
+        o.neural_rendering = true;
+        assert_eq!(nr(&o, "", Some(dir)).as_deref(), Some("1"));
+        assert_eq!(nr(&o, "", None), None);
+        // F1's row saved off takes the option back; `--set` off wins
+        assert_eq!(
+            nr(&o, "VICTORY_DLSS_NR=0\r\n", Some(dir)).as_deref(),
+            Some("0")
+        );
+        let mut set_off = o.clone();
+        set_off.more = vec!["VICTORY_DLSS_NR=0".to_owned()];
+        assert_eq!(nr(&set_off, "", Some(dir)).as_deref(), Some("0"));
+        // DLSS off (the option, or F1's choice): no neural rendering either
+        o.dlss = "off".to_owned();
+        assert_eq!(nr(&o, "", Some(dir)), None);
     }
 
     /// The two files are looked for in the folder the start loads NVIDIA's files from, and
