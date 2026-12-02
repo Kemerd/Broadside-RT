@@ -6,13 +6,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        For anything that looks wrong. A screenshot or a short video helps a lot.
+        For anything that looks wrong.
         Search the [open issues](../issues) first; if yours is there, add your logs to it instead.
+        **No copyrighted material:** no screenshots or video of a title, and no names of titles, characters, places or missions. Describe the fault and attach the logs. Issues that break this are deleted.
   - type: textarea
     id: what
     attributes:
       label: What looks wrong
-      description: Where in the game, and what it should look like. Drag screenshots or a video here.
+      description: What looks wrong, and what it should look like, in words. No screenshots or video.
     validations:
       required: true
   - type: input
@@ -48,8 +49,8 @@ body:
       label: Logs
       description: |
         Drag both files into this box. Paste `%LOCALAPPDATA%` into the address bar of File Explorer to get there.
-        1. The play log, in `%LOCALAPPDATA%ictory\logs\`: the newest `victory-nvidia-play-<date>-<time>-<number>.log`. The window shows its path at the start, on the line `Log: ...`.
-        2. The crash log: `%LOCALAPPDATA%\VIctory\data952987A\crashes.log`, and the newest `victory-<date>-<time>-<number>.crash.log` in `%LOCALAPPDATA%\VIctory\data952987A	emp\` if there is one from that run.
+        1. The play log, in `%LOCALAPPDATA%\victory\logs\`: the newest `victory-nvidia-play-<date>-<time>-<number>.log`. The window shows its path at the start, on the line `Log: ...`.
+        2. The crash log: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`, and the newest `victory-<date>-<time>-<number>.crash.log` in `%LOCALAPPDATA%\VIctory\data\7952987A\temp\` if there is one from that run.
     validations:
       required: true
   - type: dropdown

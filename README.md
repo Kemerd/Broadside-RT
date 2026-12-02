@@ -7,6 +7,12 @@
 > **No titles, anywhere.** No file, commit message, issue or pull request in this project may name a copyrighted
 > title, its publisher, its characters or its places. Contributions that do are not accepted. See
 > [AGENTS.md](AGENTS.md) and [docs/asset-policy.md](docs/asset-policy.md).
+>
+> **Before you post an issue: no copyrighted material.** No screenshots, video or audio of a title, no title files,
+> no links to any, and no names of titles, characters, places or missions. Describe the fault instead ("the interface
+> is blue", "stops two minutes in") and attach the logs. Pictures of our own overlays and launcher are fine if nothing
+> of a title shows behind them. A log can hold a folder path with a name in it: rename it in the log before you post
+> if you can, but a path left in a log is not a reason to remove an issue. Issues that break this are deleted.
 
 The best performing NVIDIA native Xbox Series builds with ray-tracing, ray-reconstruction, 32:9 ultrawide, Nvidia
 Reflex, HDR10, DLSS, frame generation up to 6x, a one-click launcher, and real crash reports.
@@ -17,6 +23,9 @@ Based on VIctory-NVIDIA (https://github.com/trustno1-coder/VIctory-NVIDIA), GPL-
 
 **Download:** [latest test build](https://github.com/Kemerd/Broadside-RT/releases) (`victory.exe`, `victory-win10.exe`, `PLAY.cmd`, `LaunchAMD.bat` and `PRECOMPILE.cmd`).
 Put them next to your own `random_xbox_game.exe` and double-click `PLAY.cmd`, or `LaunchAMD.bat` on an AMD or Intel card.
+
+**No title at hand?** [examples/paddles](examples/paddles) is a small game of our own, source and all, written
+to run through Broadside-RT. New, and not built or run yet.
 
 ## Ray tracing on the RTX cores. The real kind.
 

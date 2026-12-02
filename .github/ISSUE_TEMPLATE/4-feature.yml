@@ -8,6 +8,7 @@ body:
       value: |
         For a new feature or an improvement.
         Search the [open issues](../issues) first; if yours is there, add your logs to it instead.
+        **No copyrighted material:** no screenshots or video of a title, and no names of titles, characters, places or missions. Describe the fault and attach the logs. Issues that break this are deleted.
   - type: textarea
     id: what
     attributes:
