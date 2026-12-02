@@ -1,0 +1,23 @@
+# A small game of our own, to run through Broadside-RT: two paddles, a ball
+# and a score. Every byte of it is in this folder.
+#
+# It is NOT a workspace member. It imports from DLLs that do not exist on a PC
+# (via raw-dylib, as tests/fixtures/hle-probe does), so Windows cannot start it
+# by itself: only `victory run` can.
+[package]
+name = "paddles"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# The loader is handed a finished image, so a panic ends the process instead of
+# unwinding through frames that belong to somebody else.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+
+# An empty table keeps cargo from looking for a workspace further up.
+[workspace]
