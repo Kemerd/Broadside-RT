@@ -1741,6 +1741,7 @@ fn create() -> anyhow::Result<Host> {
                 tracing::warn!("crash tracing asked for and not there: no device-removed data settings");
             }
         }
+        crate::window::step("before the host device is made");
         let mut device: Option<ID3D12Device> = None;
         // Diagnostics: the software adapter, on which a shader's wild access
         // is an access violation in this process (a crash report with the
@@ -1771,6 +1772,7 @@ fn create() -> anyhow::Result<Host> {
         let device = device
             .ok_or_else(windows::core::Error::empty)
             .context("D3D12CreateDevice returned an empty device")?;
+        crate::window::step("the host device is made");
         require_direct_heaps(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
@@ -1863,6 +1865,7 @@ fn create() -> anyhow::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
+        crate::window::step("before Streamline is given the device");
         // Streamline is given the device (DLSS, `VICTORY_DLSS`); for frame
         // generation (`VICTORY_FRAMEGEN`) the direct queue is made through
         // its device proxy.

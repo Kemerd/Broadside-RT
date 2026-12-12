@@ -306,7 +306,9 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
     if failed != 0 && now < failed + 1000 {
         return None;
     }
-    match allocate_in_window(len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH) {
+    let take = || allocate_in_window(len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH);
+    // Room still held for the title (`crate::window`) is no reason to go without.
+    match take().or_else(|error| if crate::window::give_room() { take() } else { Err(error) }) {
         Ok(at) => Some(at),
         Err(error) => {
             FAILED_AT_MS.store(now, Relaxed);

@@ -378,7 +378,15 @@ pub fn run(
         );
         asked.mode = mode;
     }
+    // Room for the title's big reservation is held before Streamline and what
+    // it loads can fill the window the title's memory is kept in (#15).
+    if execute && asked.any() {
+        victory_hle::modules::xmem::hold_title_room();
+    }
     let available = victory_hle::streamline::init(&asked);
+    if execute && asked.any() {
+        victory_hle::modules::xmem::streamline_loaded(available.dlss || available.framegen);
+    }
     let pc_fsr = execute
         && !available.dlss
         && std::env::var("VICTORY_PC_FSR").as_deref() == Ok("1")

@@ -183,6 +183,8 @@ mod facewatch;
 mod watch;
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+mod window;
 
 #[cfg(windows)]
 pub use host::on_failure;
@@ -196,6 +198,9 @@ pub use host::trim_spare_chunks;
 /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
 #[cfg(windows)]
 pub use upload::reserve_space as reserve_upload_space;
+/// The runtime's side of the address window of the title's memory.
+#[cfg(windows)]
+pub use window::{TitleWindow, use_title_window};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
