@@ -1045,15 +1045,34 @@ pub(crate) fn first() -> bool {
 }
 
 /// A submission's one asking, begun by [`ask_first`]: whether it is made.
-pub(crate) struct AskedFirst(std::sync::Arc<(Mutex<bool>, Condvar)>);
+pub(crate) struct AskedFirst(std::sync::Arc<(std::sync::atomic::AtomicBool, Mutex<bool>, Condvar)>);
 
 impl AskedFirst {
     /// Until that asking is made (or has given up: [`ask_more`] finds out).
     pub(crate) fn wait(self) {
+        use std::sync::atomic::Ordering::Acquire;
         let done = &*self.0;
-        let mut made = done.0.lock().unwrap_or_else(|e| e.into_inner());
+        if done.0.load(Acquire) {
+            return;
+        }
+        // Brief bounded spin before sleeping in the OS condvar: avoids ~150-300 us
+        // Windows wakeup latency when `victory-ask` is almost finished.
+        let spin_us = crate::shadow::wait_spin();
+        if spin_us != 0 {
+            let until = std::time::Instant::now() + std::time::Duration::from_micros(spin_us);
+            while !done.0.load(Acquire) {
+                if std::time::Instant::now() >= until {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            if done.0.load(Acquire) {
+                return;
+            }
+        }
+        let mut made = done.1.lock().unwrap_or_else(|e| e.into_inner());
         while !*made {
-            made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
+            made = done.2.wait(made).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -1063,14 +1082,19 @@ impl AskedFirst {
 pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
     type Job = Box<dyn FnOnce() + Send>;
     static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
-    let done = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+    let done = std::sync::Arc::new((
+        std::sync::atomic::AtomicBool::new(false),
+        Mutex::new(false),
+        Condvar::new(),
+    ));
     let told = done.clone();
     let job: Job = Box::new(move || {
         // (However it ends, the submission that waits goes on: where no
         // asking stands it makes its own.)
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
-        *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        told.1.notify_all();
+        told.0.store(true, std::sync::atomic::Ordering::Release);
+        *told.1.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        told.2.notify_all();
     });
     let thread = THREAD.get_or_init(|| {
         let (send, jobs) = std::sync::mpsc::channel::<Job>();
