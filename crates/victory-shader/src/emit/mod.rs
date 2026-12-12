@@ -5001,6 +5001,51 @@ mod barycentric_tests {
         validate(&shader);
     }
 
+    /// A single TEXCOORD element supplies both the provoking vertex and a
+    /// perspective-correct channel. Both reads feed the exported colour.
+    #[test]
+    fn mixed_flat_and_smooth_input() {
+        let [e0, e1] = exp_mrt0(2);
+        let words = [
+            0xC80E_0202, // v_interp_mov_f32 v3, p0, attr0.z
+            0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
+            0xC809_0001, // v_interp_p2_f32 v2, v1, attr0.x
+            v_add_f32(2, 2, 3),
+            e0, e1, S_ENDPGM,
+        ];
+        let shader = pixel(&words, PERSP_CENTER);
+        if std::env::var_os("VICTORY_MIXED_INTERP").is_some_and(|v| v == "1") {
+            let shader = shader.unwrap();
+            assert_eq!(texcoord_mode(&shader), 1);
+            validate(&shader);
+        } else {
+            assert!(shader.is_err());
+        }
+    }
+
+    /// Scalar-only and lane-varying compares must take different SCC paths.
+    #[test]
+    fn pixel_mask_scc_requires_a_uniform_compare() {
+        let [e0, e1] = exp_mrt0(2);
+        let compile = |source: u32| {
+            let words = [
+                0xd401006a, 240 | (source << 9), // compare 0.5 with source
+                0x8788_7e6a, // s_and_b64 s[8:9], vcc, exec
+                0x8506_8281, // select 1 or 2 under SCC
+                0x7e04_0206, // move the selected value to v2
+                e0, e1, S_ENDPGM,
+            ];
+            pixel_in(&words, PERSP_CENTER, &[element("TEXCOORD", 0, 0)], true, vec![])
+        };
+        let uniform = compile(242); // 1.0
+        if std::env::var_os("VICTORY_UNIFORM_MASK_SCC").is_some_and(|v| v == "1") {
+            validate(&uniform.unwrap());
+        } else {
+            assert!(uniform.is_err());
+        }
+        assert!(compile(256).is_err()); // v0 can differ between lanes
+    }
+
     /// P10 of an attribute the program interpolates is P1 - P0.
     #[test]
     fn p10_of_an_interpolated_attribute() {

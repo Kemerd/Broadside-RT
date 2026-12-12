@@ -93,7 +93,7 @@ pub(super) fn part_bytes() -> usize {
 /// `VICTORY_IMAGE_PARTS=0`: nothing is opened and every run goes by memcpy on
 /// the capture thread (the fallback if the probe says the driver will not have
 /// it). On unless that.
-fn parts_on() -> bool {
+pub(super) fn parts_on() -> bool {
     crate::toggled!("VICTORY_IMAGE_PARTS")
 }
 

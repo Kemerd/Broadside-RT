@@ -35,7 +35,7 @@
 //!   `VirtualProtect` fail with error 87), nor unmap a view in it. Pages
 //!   outside the opened part are free to change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -296,6 +296,8 @@ struct Views {
     /// page is a write of the bytes every other view shows
     /// (`crate::watch` guards them all).
     pages: BTreeMap<(usize, u64), Vec<usize>>,
+    /// Physical pages whose aliases are individually tracked by the write guard.
+    guarded_aliases: BTreeSet<(usize, u64)>,
     /// Of those, how many are shown more than once.
     pages_twice: usize,
     /// Sections by handle: bytes, whether native GPU imports are safe, and
@@ -313,6 +315,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     views: BTreeMap::new(),
     identities: BTreeMap::new(),
     pages: BTreeMap::new(),
+    guarded_aliases: BTreeSet::new(),
     pages_twice: 0,
     sections: Vec::new(),
     next_generation: 0,
@@ -382,10 +385,12 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             });
         v.identities.insert(at, identity);
         for k in 0..len.div_ceil(K64) {
-            let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
+            let key = (section, offset + (k * K64) as u64);
+            let shown = v.pages.entry(key).or_default();
             shown.push(at + k * K64);
-            let twice = shown.len() == 2;
-            v.pages_twice += usize::from(twice);
+            let after = shown.len();
+            v.pages_twice += usize::from(after == 2);
+            update_guarded_alias(&mut v.guarded_aliases, key, after - 1, after);
         }
     }
     // This view is writable from now on: a guard over the same bytes at
@@ -423,8 +428,18 @@ pub(crate) fn views_gone(at: usize, len: usize) {
                     v.pages.remove(&key);
                 }
                 v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
+                update_guarded_alias(&mut v.guarded_aliases, key, before, after);
             }
         }
+    }
+}
+
+fn update_guarded_alias(index: &mut BTreeSet<(usize, u64)>, key: (usize, u64), before: usize, after: usize) {
+    let tracked = 2..=crate::watch::MANY_VIEWS;
+    match (tracked.contains(&before), tracked.contains(&after)) {
+        (false, true) => { index.insert(key); }
+        (true, false) => { index.remove(&key); }
+        _ => {}
     }
 }
 
@@ -449,13 +464,19 @@ pub(crate) fn shown_elsewhere_in(spans: impl IntoIterator<Item = (usize, usize)>
         let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
         for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
             let from = start.max(base) & !(K64 - 1);
-            for page in (from..end.min(base + bytes)).step_by(K64) {
-                let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+            let to = end.min(base + bytes);
+            if from >= to {
+                continue;
+            }
+            let first_byte = offset + (from - base) as u64;
+            let last_byte = offset + (to - 1 - base) as u64;
+            for key in v.guarded_aliases.range((section, first_byte)..=(section, last_byte)) {
+                if !(key.1 - first_byte).is_multiple_of(K64 as u64) {
                     continue;
-                };
-                if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
-                    out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
                 }
+                let page = base + (key.1 - offset) as usize;
+                let shown = &v.pages[key];
+                out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
             }
         }
     }
@@ -1551,6 +1572,30 @@ pub(crate) mod tests {
         assert_eq!(stretch_in(&views, at + 5 * K64, 2 * K64), None, "into the other section");
         assert_eq!(stretch_in(&views, at + 6 * K64, K64), Some((at + 6 * K64, K64, 8, 16 * K64 as u64)));
         assert_eq!(stretch_in(&views, at + 7 * K64, K64), None, "the gap");
+    }
+
+    #[test]
+    fn alias_index_tracks_partial_spans_remaps_and_the_many_view_limit() {
+        let base = 0x71_4000_0000usize;
+        let others = base + 8 * K64;
+        let section = 0xcafe;
+        let mid = base + K64;
+        title_memory_view(base, 3 * K64, section, 0);
+        title_memory_view(others, K64, section, K64 as u64);
+        assert!(shown_elsewhere(base, mid).is_empty());
+        assert_eq!(shown_elsewhere(mid + 1, mid + 2), vec![(mid, vec![others])]);
+        for i in 1..crate::watch::MANY_VIEWS {
+            title_memory_view(others + i * K64, K64, section, K64 as u64);
+        }
+        assert!(shown_elsewhere(base, base + 3 * K64).is_empty());
+        views_gone(others + K64, K64);
+        let alias = shown_elsewhere(mid, mid + K64);
+        assert_eq!(alias.len(), 1);
+        assert_eq!(alias[0].1.len(), crate::watch::MANY_VIEWS - 1);
+        assert!(!alias[0].1.contains(&(others + K64)));
+        views_gone(others, crate::watch::MANY_VIEWS * K64);
+        assert!(shown_elsewhere(mid, mid + K64).is_empty());
+        views_gone(base, 3 * K64);
     }
 
     /// What the runtime forgets when memory is mapped anew.

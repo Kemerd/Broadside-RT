@@ -995,6 +995,29 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         .push_back((started, Retired::Resource(object)));
 }
 
+/// All these references became unreachable when the same descriptor allocator lock
+/// was released. Capture their retirement point after that release and keep the
+/// individual records so the grave's limit still counts resources.
+pub(crate) fn retire_resources(resources: Vec<ID3D12Resource>) {
+    if resources.is_empty() {
+        return;
+    }
+    if !crate::asked_for!("VICTORY_RETIRE_BATCH") {
+        resources.into_iter().for_each(retire_resource);
+        return;
+    }
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    let count = resources.len() as u64;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(count, Ordering::Relaxed);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(count, Ordering::Relaxed);
+    retired_shard().lock().unwrap_or_else(|e| e.into_inner())
+        .extend(resources.into_iter().map(|r| (started, Retired::Resource(r))));
+}
+
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
 /// is reset, about two frames: the device losses of the night of 2026-11-25
@@ -2399,6 +2422,10 @@ pub(crate) struct HostList {
     /// ([`crate::mesh_rest`]): a draw state that saw another number binds
     /// its pipeline and root signature again.
     rests: std::sync::atomic::AtomicU64,
+    /// Unique recording generation, including across destruction and address reuse, so
+    /// reusing the list after a reset re-attaches shared slot resources
+    /// (`VICTORY_LIST_SLOT_LIFETIME=1`).
+    resets: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The pair of timestamps its run is timed with since its last reset
@@ -3599,6 +3626,8 @@ fn take_chunk_kind(host: &Host, size: u64, wb: bool, shared: bool) -> Option<(Ch
     let (buffer, data, actual_wb) = if shared {
         let (b, d) = host.shared_buffer(size)?;
         (b, d, false)
+    } else if let Some((b, data)) = mapped_scratch_chunk(host, size) {
+        (b, data, false)
     } else {
         host.upload_buffer_maybe_wb(size, wb)?
     };
@@ -3614,6 +3643,67 @@ fn take_chunk_kind(host: &Host, size: u64, wb: bool, shared: bool) -> Option<(Ch
         wb: actual_wb,
     };
     Some((chunk, size))
+}
+
+/// An optional read-only GPU upload chunk. The CPU writes through the BAR and
+/// shaders consume the same bytes in local memory. Only the normal upload
+/// pool uses it. Shared scratch and the one-shot streaming path keep their
+/// original heap types. Count all successful allocations over the run, even
+/// after eviction, so the requested cap is conservative.
+fn mapped_scratch_chunk(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    static ALLOCATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let limit = *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_SCRATCH_BAR_MB").ok().and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0).saturating_mul(1 << 20)
+    });
+    if size == 0 || ALLOCATED.load(Ordering::Relaxed).saturating_add(size) > limit || !host.mapped_card_memory() {
+        return None;
+    }
+    let [budget, used, ..] = host.video_memory()?;
+    if used.saturating_add(size) > (budget / 10) * 8 {
+        return None;
+    }
+    let before = ALLOCATED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        n.checked_add(size).filter(|total| *total <= limit)
+    }).ok()?;
+    let buffer = host.mapped_card_buffer(size, false);
+    if buffer.is_none() {
+        ALLOCATED.fetch_sub(size, Ordering::Relaxed);
+    } else if before == 0 {
+        tracing::info!(size, limit, "read-only list scratch uses GPU upload memory (VICTORY_SCRATCH_BAR_MB)");
+    }
+    buffer
+}
+
+#[cfg(test)]
+mod mapped_scratch_tests {
+    use super::*;
+
+    #[test]
+    fn gpu_reads_cpu_written_scratch_at_the_requested_offset() {
+        if std::env::var_os("VICTORY_SCRATCH_BAR_MB").is_none() {
+            return;
+        }
+        let Some(host) = host() else { return };
+        if !host.mapped_card_memory() {
+            return;
+        }
+        let size = 65_536;
+        let (src, mapped) = mapped_scratch_chunk(host, size).expect("space for a test chunk");
+        let (out, read) = host.shared_buffer(size).unwrap();
+        let list = host.new_list().unwrap();
+        let bytes: Vec<u8> = (0..8103).map(|i| ((i * 13) ^ (i >> 5)) as u8).collect();
+        // SAFETY: both mappings cover 64 KiB. The source stays live throughout
+        // the copy; execute waits for the GPU before the read on the CPU.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.add(257), bytes.len());
+            list.list.CopyBufferRegion(&out, 77, &src, 257, bytes.len() as u64);
+        }
+        list.close();
+        host.execute(&[&list]);
+        assert_eq!(unsafe { std::slice::from_raw_parts(read.add(77), bytes.len()) }, bytes.as_slice());
+    }
 }
 
 /// A kept chunk matching `fits` for a list that asks for `size` bytes, and
@@ -4484,6 +4574,10 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Shared resource handles kept for this list's non-shared dynamic
+    /// descriptor slots (`VICTORY_LIST_SLOT_LIFETIME=1`), dropped only when
+    /// this list is reset or dropped after its final GPU fence.
+    slot_kept: Vec<std::sync::Arc<ID3D12Resource>>,
     /// The pipelines and root signatures [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -4582,6 +4676,7 @@ impl Deferred {
         self.prelude_uploads.clear();
         self.upload_bytes = 0;
         self.kept.clear();
+        self.slot_kept.clear();
         self.bound.clear();
         self.refreshed.clear();
         self.gpu_written.clear();
@@ -7747,6 +7842,7 @@ impl Host {
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
                 rests: std::sync::atomic::AtomicU64::new(0),
+                resets: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
                 meter: AtomicU32::new(meter),
                 pipeline_meter: AtomicU32::new(u32::MAX),
@@ -11364,6 +11460,7 @@ impl HostList {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
+        self.resets.store(self.epoch(), Ordering::Relaxed);
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
@@ -12212,6 +12309,7 @@ impl HostList {
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
+                && deferred.slot_kept.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
@@ -12853,6 +12951,22 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Generation allocated when this host list was created or last reset (`VICTORY_LIST_SLOT_LIFETIME=1`).
+    pub(crate) fn resets(&self) -> u64 {
+        self.resets.load(Ordering::Relaxed)
+    }
+
+    /// Keeps a shared resource handle alive until the list is reset or
+    /// dropped after its final GPU fence (`VICTORY_LIST_SLOT_LIFETIME=1`).
+    pub(crate) fn keep_slot_resource(&self, resource: std::sync::Arc<ID3D12Resource>) {
+        self.deferred().slot_kept.push(resource);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_kept_len(&self) -> usize {
+        self.deferred().slot_kept.len()
     }
 
     /// Whether this is the first time since the reset that the list asks

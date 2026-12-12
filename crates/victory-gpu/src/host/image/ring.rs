@@ -408,21 +408,23 @@ fn run(queue: &CopyQueue, lane: &mut Lane, job: Job) -> windows::core::Result<()
         fail(format_args!("no copy list for the image's capture {number}"));
     };
 
-    // 1. Where each run is read from. While `_reading` is held the title
+    // 1. Where each run is read from. While the read guard is held the title
     // changes no mapping, so the address `beside` gives is of the same pages
     // the title's address is.
     let resolving = Instant::now();
     lane.pieces.clear();
     let part = source::part_bytes();
     {
-        let _reading = crate::watch::title_memory_reading();
+        // Only resolving an alias needs to hold the mappings here. The memory
+        // fallback reads the title address later through copy_mapped.
+        let reading = (queue.title_read.is_none() && source::parts_on()).then(crate::watch::title_memory_reading);
         for &(title, stage_at, len) in &runs {
             let len = len as usize;
             // Our own address of the same pages, if the title's memory there
             // is one run of a section; private memory has none and is never
             // opened (its pages cannot be protected while a heap stands on
             // them, and the write watch protects them).
-            let Some(ours) = crate::inplace::beside(title, len) else {
+            let Some(ours) = reading.as_ref().and_then(|_| crate::inplace::beside(title, len)) else {
                 push(
                     &mut lane.pieces,
                     Piece::Memory {
@@ -493,7 +495,20 @@ fn run(queue: &CopyQueue, lane: &mut Lane, job: Job) -> windows::core::Result<()
                     continue;
                 };
                 lane.memcpys.push((title, slot_at, len));
-                lane.copies.push((buffer.clone(), slot_at, stage, len));
+                // The CPU may pack disjoint title ranges into adjacent bytes of the same
+                // upload. Once packed, only the upload and stage offsets matter to D3D12.
+                let mut joined = false;
+                if crate::asked_for!("VICTORY_IMAGE_PACK_UPLOAD")
+                    && let Some((prev, from, into, bytes)) = lane.copies.last_mut()
+                    && prev.as_raw() == buffer.as_raw()
+                    && *from + *bytes == slot_at && *into + *bytes == stage
+                {
+                    *bytes += len;
+                    joined = true;
+                }
+                if !joined {
+                    lane.copies.push((buffer.clone(), slot_at, stage, len));
+                }
                 slot_at += len;
             }
         }
@@ -504,6 +519,12 @@ fn run(queue: &CopyQueue, lane: &mut Lane, job: Job) -> windows::core::Result<()
         Some((_, at, _)) => memcpy(*at, &lane.memcpys),
         None => 0,
     };
+    if let Some(read) = &queue.title_read {
+        // This FIFO lane has copied every title byte for this capture. The GPU reads only
+        // our upload slot, kept alive until the captured fence advances. The stage and
+        // every consumer on the direct queue still use that GPU fence.
+        read.signal(number);
+    }
     let total: u64 = lane.copies.iter().map(|c| c.3).sum();
     {
         let (allocator, list) = &list;
@@ -549,6 +570,26 @@ fn memcpy(slot: usize, memcpys: &[(usize, u64, u64)]) -> u64 {
     if slot == 0 || memcpys.is_empty() {
         return 0;
     }
+    const CHUNK: u64 = 256 << 10;
+    if total > CHUNK && crate::asked_for!("VICTORY_IMAGE_CHUNK_MEMCPY")
+        && memcpys.iter().any(|&(_, _, len)| len > CHUNK)
+    {
+        let mut chunks = Vec::with_capacity(memcpys.len() + (total / CHUNK) as usize);
+        for &(src, dst, len) in memcpys {
+            let mut at = 0;
+            while at < len {
+                let bytes = CHUNK.min(len - at);
+                chunks.push((src + at as usize, dst + at, bytes));
+                at += bytes;
+            }
+        }
+        crate::shadow::wide_each_scoped(chunks.len(), 1, &|start, end| {
+            for &(src, dst, bytes) in &chunks[start..end] {
+                crate::host::copy_mapped((slot + dst as usize) as *mut u8, src as *const u8, bytes as usize, false);
+            }
+        });
+        return total;
+    }
     if memcpys.len() >= 4 && total > 256 << 10 {
         let jobs = Arc::new(memcpys.to_vec());
         crate::shadow::wide_each(jobs.len(), move |i| {
@@ -579,6 +620,21 @@ fn memcpy(slot: usize, memcpys: &[(usize, u64, u64)]) -> u64 {
 mod tests {
     use super::*;
     use crate::host::host;
+
+    #[test]
+    fn large_scattered_uploads_preserve_bytes_and_gaps() {
+        let n = (768 << 10) + 12;
+        let source: Vec<u8> = (0..n).map(|i| ((i % 251) + (i / 4096)) as u8).collect();
+        let mut slot = vec![0xa5; n + 32];
+        let first = 512 << 10;
+        let left = n - first;
+        let base = source.as_ptr() as usize;
+        let runs = [(base + first, 4, left as u64), (base, (left + 12) as u64, first as u64)];
+        assert_eq!(memcpy(slot.as_mut_ptr() as usize, &runs), n as u64);
+        assert_eq!(&slot[4..4 + left], &source[first..]);
+        assert_eq!(&slot[left + 12..n + 12], &source[..first]);
+        assert!(slot[..4].iter().chain(&slot[left + 4..left + 12]).chain(&slot[n + 12..]).all(|&b| b == 0xa5));
+    }
 
     #[test]
     fn the_layout_puts_runs_one_after_the_other() {
@@ -664,7 +720,7 @@ mod tests {
             return;
         };
         assert!(start(copy));
-        let words: Vec<u32> = (0..40_000u32)
+        let mut words: Vec<u32> = (0..40_000u32)
             .map(|i| i.wrapping_mul(0x9e37_79b9) ^ 0x5a5a_5a5a)
             .collect();
         let base = words.as_ptr() as usize;
@@ -682,7 +738,12 @@ mod tests {
                     .collect()
             })
             .collect();
+        let original = words.clone();
         let (capture, _landed) = enqueue(host, &spans).expect("a capture");
+        if copy.title_read.is_some() {
+            super::super::gate::Clock::wait(copy, capture.number);
+            words.fill(0xdead_beef);
+        }
         super::super::queue::wait(&copy.captured, capture.number);
         let mut rig = crate::inplace::Rig::new(&host.device).expect("a rig");
         for (copy_at, runs) in picks.iter().enumerate() {
@@ -690,7 +751,7 @@ mod tests {
                 let got = rig
                     .fetch(&capture.stage, capture.offsets[copy_at][run_at], count * 4)
                     .expect("a fetch");
-                let want: Vec<u8> = words[word..word + count]
+                let want: Vec<u8> = original[word..word + count]
                     .iter()
                     .flat_map(|w| w.to_le_bytes())
                     .collect();

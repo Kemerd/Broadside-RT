@@ -475,8 +475,9 @@ pub(in crate::host) unsafe fn record_gather(list: &ID3D12GraphicsCommandList, ga
         let table_gpu = gathered.table.1.GetGPUVirtualAddress();
         let stream_gpu = stream.GetGPUVirtualAddress();
         let counts_gpu = gathered.counts.1.GetGPUVirtualAddress();
+        let mut fixed_bound = false;
         for copy in &gathered.copies {
-            record_copy(p, list, table_gpu, stream_gpu, counts_gpu, copy);
+            record_copy(p, list, table_gpu, stream_gpu, counts_gpu, copy, &mut fixed_bound);
         }
         // The counts go to read-back memory behind the last dispatch.
         states.want(&gathered.counts.1, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -500,6 +501,7 @@ unsafe fn record_copy(
     stream_gpu: u64,
     counts_gpu: u64,
     copy: &Copy,
+    fixed_bound: &mut bool,
 ) {
     let mut done = 0u32;
     while done < copy.parts {
@@ -519,6 +521,7 @@ unsafe fn record_copy(
                 copy.capacity,
                 counts_gpu,
                 copy.slot * 4,
+                fixed_bound,
             );
         }
         add(stat::GATHERS, 1);
@@ -650,6 +653,7 @@ fn regather(host: &Host, rig: &mut Rig, g: &Gathered, copy: &Copy, mut remaining
                     stream.GetGPUVirtualAddress(),
                     g.counts.1.GetGPUVirtualAddress(),
                     &again,
+                    &mut false,
                 );
                 states.want(&g.counts.1, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 states.flush(list);

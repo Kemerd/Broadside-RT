@@ -928,8 +928,11 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 
 /// How the title's thread affinities are applied (`VICTORY_TITLE_AFFINITY`):
 /// `fast` (the default) maps the title's processor numbers onto the host's
-/// fastest processors first, `free` leaves the title's threads to the host's
-/// scheduler, `keep` applies them as asked.
+/// fastest processors first, `physical` (opt-in) spreads low processor numbers
+/// across distinct physical fast cores first (by `EfficiencyClass` and
+/// `CoreIndex`), then their SMT siblings, then lower classes while respecting
+/// any pre-existing restricted process affinity mask, `free` leaves the
+/// title's threads to the host's scheduler, `keep` applies them as asked.
 ///
 /// The title pins its threads by processor number, as on the console's eight
 /// cores that are all alike: its busiest workers (at "highest") to 0-7, one
@@ -938,27 +941,96 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 /// cores are 0, 1, 6-9, 18 and 19, so 0-7 held four slow ones and 13 is a
 /// slow one (thread dump in the prison cell, 2026-11-27). With `fast` the
 /// title's 0-7 are the eight fast cores there; where all cores are alike the
-/// order is the host's own and nothing changes.
+/// order is the host's own and nothing changes. On hybrid Intel processors
+/// with SMT, `fast` maps 0-7 onto both SMT siblings of the first four fast
+/// cores; `physical` maps them onto distinct physical fast cores first,
+/// falling back deterministically to their SMT siblings when fewer than eight
+/// physical fast cores are available (and spreading physical cores before SMT
+/// siblings on uniform SMT chips only when `physical` is explicitly selected).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TitleAffinity {
     Fast,
+    Physical,
     Free,
     Keep,
+}
+
+fn parse_title_affinity(value: Option<&str>) -> TitleAffinity {
+    match value.map(str::trim) {
+        Some("physical") => TitleAffinity::Physical,
+        Some("free") => TitleAffinity::Free,
+        Some("keep") => TitleAffinity::Keep,
+        _ => TitleAffinity::Fast,
+    }
 }
 
 fn title_affinity() -> TitleAffinity {
     static MODE: std::sync::OnceLock<TitleAffinity> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        match std::env::var("VICTORY_TITLE_AFFINITY")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            Some("free") => TitleAffinity::Free,
-            Some("keep") => TitleAffinity::Keep,
-            _ => TitleAffinity::Fast,
-        }
+        parse_title_affinity(std::env::var("VICTORY_TITLE_AFFINITY").ok().as_deref())
     })
+}
+
+/// Group-0 logical processors from Windows CPU sets:
+/// `(LogicalProcessorIndex, EfficiencyClass, CoreIndex)`. `None` if the query
+/// fails or reports no group-0 processors.
+#[cfg(windows)]
+fn group0_cpu_sets() -> Option<Vec<(u8, u8, u8)>> {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut bytes = 0u32;
+    // SAFETY: a size query, then the call into a buffer of that size.
+    unsafe {
+        GetSystemCpuSetInformation(
+            std::ptr::null_mut(),
+            0,
+            &mut bytes,
+            GetCurrentProcess(),
+            0,
+        )
+    };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
+    let ok = unsafe {
+        GetSystemCpuSetInformation(
+            buffer.as_mut_ptr().cast(),
+            bytes,
+            &mut bytes,
+            GetCurrentProcess(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let mut cores = Vec::new();
+    let mut at = 0usize;
+    while at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+        // SAFETY: a record inside the buffer; each says its own size.
+        let info = unsafe {
+            &*(buffer
+                .as_ptr()
+                .cast::<u8>()
+                .add(at)
+                .cast::<SYSTEM_CPU_SET_INFORMATION>())
+        };
+        if info.Size == 0 {
+            break;
+        }
+        // SAFETY: the record's type is CpuSet (the only one there is).
+        let set = unsafe { &info.Anonymous.CpuSet };
+        if set.Group == 0 {
+            cores.push((
+                set.LogicalProcessorIndex,
+                set.EfficiencyClass,
+                set.CoreIndex,
+            ));
+        }
+        at += info.Size as usize;
+    }
+    (!cores.is_empty()).then_some(cores)
 }
 
 /// The host's logical processors of group 0, fastest first: by efficiency
@@ -969,57 +1041,12 @@ fn fast_first() -> Option<&'static [u8]> {
     static ORDER: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
     ORDER
         .get_or_init(|| {
-            use windows_sys::Win32::System::SystemInformation::{
-                GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
-            };
-            use windows_sys::Win32::System::Threading::GetCurrentProcess;
-            let mut bytes = 0u32;
-            // SAFETY: a size query, then the call into a buffer of that size.
-            unsafe {
-                GetSystemCpuSetInformation(
-                    std::ptr::null_mut(),
-                    0,
-                    &mut bytes,
-                    GetCurrentProcess(),
-                    0,
-                )
-            };
-            let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
-            // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
-            let ok = unsafe {
-                GetSystemCpuSetInformation(
-                    buffer.as_mut_ptr().cast(),
-                    bytes,
-                    &mut bytes,
-                    GetCurrentProcess(),
-                    0,
-                )
-            };
-            if ok == 0 {
-                return None;
-            }
-            let mut cores = Vec::new();
-            let mut at = 0usize;
-            while at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
-                // SAFETY: a record inside the buffer; each says its own size.
-                let info = unsafe {
-                    &*(buffer
-                        .as_ptr()
-                        .cast::<u8>()
-                        .add(at)
-                        .cast::<SYSTEM_CPU_SET_INFORMATION>())
-                };
-                if info.Size == 0 {
-                    break;
-                }
-                // SAFETY: the record's type is CpuSet (the only one there is).
-                let set = unsafe { &info.Anonymous.CpuSet };
-                if set.Group == 0 {
-                    cores.push((set.LogicalProcessorIndex, set.EfficiencyClass));
-                }
-                at += info.Size as usize;
-            }
-            Some(order_fast_first(&cores))
+            let sets = group0_cpu_sets()?;
+            let pairs: Vec<(u8, u8)> = sets
+                .into_iter()
+                .map(|(lp, class, _)| (lp, class))
+                .collect();
+            Some(order_fast_first(&pairs))
         })
         .as_deref()
 }
@@ -1030,6 +1057,117 @@ fn order_fast_first(cores: &[(u8, u8)]) -> Vec<u8> {
     let mut cores = cores.to_vec();
     cores.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     cores.into_iter().map(|c| c.0).collect()
+}
+
+/// Remapping plan for `VICTORY_TITLE_AFFINITY=physical`: group-0 logical
+/// processors ordered distinct physical fast cores first, then their SMT
+/// siblings, then lower efficiency classes (stable numeric logical processor
+/// order within each rank), together with the pre-existing restricted process
+/// affinity mask when one is active (`None` when unrestricted).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PhysicalPlan {
+    order: Vec<u8>,
+    restricted_mask: Option<usize>,
+}
+
+/// Builds a [`PhysicalPlan`] from `(LogicalProcessorIndex, EfficiencyClass, CoreIndex)`
+/// records and an optional pre-existing process affinity mask.
+///
+/// When `process_mask` restricts the process to a strict subset of group-0
+/// processors, only those allowed logical processors enter `order`, and
+/// `restricted_mask` is kept so remapping never emits a disallowed processor
+/// bit. Returns `None` on empty/unknown topology or a zero/disjoint mask.
+fn plan_physical_order(
+    cores: &[(u8, u8, u8)],
+    process_mask: Option<usize>,
+    separate_siblings: bool,
+) -> Option<PhysicalPlan> {
+    if cores.is_empty() {
+        return None;
+    }
+    let every = cores
+        .iter()
+        .filter(|&&(lp, ..)| u32::from(lp) < usize::BITS)
+        .fold(0usize, |m, &(lp, ..)| m | (1usize << lp));
+    let restricted_mask = match process_mask {
+        Some(0) => return None,
+        Some(mask) if every != 0 && (mask & every) != every => Some(mask),
+        _ => None,
+    };
+    let mut allowed: Vec<(u8, u8, u8)> = match restricted_mask {
+        Some(mask) => cores
+            .iter()
+            .copied()
+            .filter(|&(lp, ..)| u32::from(lp) < usize::BITS && (mask & (1usize << lp)) != 0)
+            .collect(),
+        None => cores.to_vec(),
+    };
+    if allowed.is_empty() {
+        return None;
+    }
+    // Sort by logical processor number first so sibling rank 0 is always the
+    // lowest-numbered allowed logical processor on each physical core, even
+    // when Windows returns CPU set records out of numeric order.
+    allowed.sort_by_key(|&(lp, ..)| lp);
+    allowed.dedup_by_key(|c| c.0);
+    let mut seen_on_core = [0u8; 256];
+    let mut ranked: Vec<(u8, u8, u8)> = Vec::with_capacity(allowed.len());
+    for (lp, class, core_index) in allowed {
+        let rank = seen_on_core[usize::from(core_index)];
+        seen_on_core[usize::from(core_index)] = rank.saturating_add(1);
+        ranked.push((lp, class, rank));
+    }
+    // Highest efficiency class first, then distinct physical cores (rank 0)
+    // before SMT siblings (rank 1+), then ascending logical processor number.
+    ranked.sort_by_key(|&(lp, class, sibling)| {
+        if separate_siblings {
+            (sibling, u8::MAX - class, lp)
+        } else {
+            (u8::MAX - class, sibling, lp)
+        }
+    });
+    let order = ranked.into_iter().map(|(lp, ..)| lp).collect();
+    Some(PhysicalPlan {
+        order,
+        restricted_mask,
+    })
+}
+
+/// The host's logical processors of group 0 for `VICTORY_TITLE_AFFINITY=physical`,
+/// respecting any pre-existing restricted process affinity mask. `None` if the
+/// topology could not be read or has no allowed processors.
+#[cfg(windows)]
+fn physical_order() -> Option<&'static PhysicalPlan> {
+    static PLAN: std::sync::OnceLock<Option<PhysicalPlan>> = std::sync::OnceLock::new();
+    PLAN.get_or_init(|| {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+        let sets = group0_cpu_sets()?;
+        let (mut ours, mut system) = (0usize, 0usize);
+        // SAFETY: this process's own affinity masks.
+        let process_mask =
+            (unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut ours, &mut system) } != 0)
+                .then_some(ours);
+        let separate_siblings = std::env::var_os("VICTORY_TITLE_PHYSICAL_SPREAD").is_some_and(|v| v == "1");
+        let plan = plan_physical_order(&sets, process_mask, separate_siblings);
+        match &plan {
+            Some(p) => {
+                let mask = p
+                    .restricted_mask
+                    .map_or_else(|| "all".to_owned(), |m| format!("{m:#x}"));
+                tracing::info!(
+                    processors = p.order.len(),
+                    first16 = ?&p.order[..p.order.len().min(16)],
+                    %mask,
+                    "title affinities mapped to distinct physical fast cores first (VICTORY_TITLE_AFFINITY=physical)"
+                );
+            }
+            None => tracing::warn!(
+                "VICTORY_TITLE_AFFINITY=physical: topology or process affinity mask unusable; leaving title affinities as asked"
+            ),
+        }
+        plan
+    })
+    .as_ref()
 }
 
 /// The title's processor mask with its processor `i` taken as the `i`-th of
@@ -1046,6 +1184,52 @@ fn remap_mask(mask: usize, order: &[u8]) -> usize {
         }
     }
     out
+}
+
+/// Applies `plan` to a title's group-0 affinity mask.
+///
+/// When a pre-existing restricted process affinity mask is active, every bit
+/// emitted lies inside that mask; bits past `plan.order` are kept only if they
+/// are already allowed, so remapping never overrides the process restriction.
+fn remap_mask_physical(mask: usize, plan: &PhysicalPlan) -> usize {
+    let Some(allowed) = plan.restricted_mask else {
+        return remap_mask(mask, &plan.order);
+    };
+    let mut out = 0usize;
+    for i in 0..usize::BITS as usize {
+        if mask & (1usize << i) == 0 {
+            continue;
+        }
+        if let Some(&p) = plan.order.get(i) {
+            if usize::from(p) < usize::BITS as usize {
+                out |= 1usize << p;
+            }
+        } else if (allowed & (1usize << i)) != 0 {
+            out |= 1usize << i;
+        }
+    }
+    out
+}
+
+/// Replacement group-0 affinity mask for `SetThreadGroupAffinity`, or `None`
+/// to leave `asked_mask` untouched (non-zero group, `Keep`/`Free`, unknown
+/// topology, or empty remapped mask).
+fn remap_group_affinity(
+    group: u16,
+    asked_mask: usize,
+    mode: TitleAffinity,
+    fast_order: Option<&[u8]>,
+    physical: Option<&PhysicalPlan>,
+) -> Option<usize> {
+    if group != 0 {
+        return None;
+    }
+    let mapped = match mode {
+        TitleAffinity::Fast => remap_mask(asked_mask, fast_order?),
+        TitleAffinity::Physical => remap_mask_physical(asked_mask, physical?),
+        TitleAffinity::Free | TitleAffinity::Keep => return None,
+    };
+    (mapped != 0).then_some(mapped)
 }
 
 /// [`title_affinity`].
@@ -1074,13 +1258,17 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a valid affinity to read.
     let mut asked = unsafe { *affinity };
-    if asked.Group == 0
-        && let Some(order) = fast_first()
-    {
-        let mapped = remap_mask(asked.Mask, order);
-        if mapped != 0 {
-            asked.Mask = mapped;
+    let mapped = match mode {
+        TitleAffinity::Fast => {
+            remap_group_affinity(asked.Group, asked.Mask, mode, fast_first(), None)
         }
+        TitleAffinity::Physical => {
+            remap_group_affinity(asked.Group, asked.Mask, mode, None, physical_order())
+        }
+        TitleAffinity::Free | TitleAffinity::Keep => None,
+    };
+    if let Some(mapped) = mapped {
+        asked.Mask = mapped;
     }
     // SAFETY: the title's thread handle and out pointer, our copy of its affinity.
     unsafe { host_set(thread, &asked, previous) }
@@ -1458,6 +1646,213 @@ mod tests {
         }
         // Past the host's processors a bit stays where it is.
         assert_eq!(remap_mask(1 << 40, &order), 1 << 40);
+    }
+
+    fn hybrid_ht_topology(p_cores: u8, e_cores: u8, core_stride: u8) -> Vec<(u8, u8, u8)> {
+        let mut sets = Vec::new();
+        let mut lp = 0u8;
+        for p in 0..p_cores {
+            let core_index = p * core_stride;
+            for _ in 0..2 {
+                sets.push((lp, 1, core_index));
+                lp += 1;
+            }
+        }
+        let e_base = p_cores * core_stride;
+        for e in 0..e_cores {
+            sets.push((lp, 0, e_base + e));
+            lp += 1;
+        }
+        sets
+    }
+
+    #[test]
+    fn title_affinity_switch_preserves_defaults_and_accepts_physical() {
+        assert_eq!(parse_title_affinity(None), TitleAffinity::Fast);
+        assert_eq!(parse_title_affinity(Some("")), TitleAffinity::Fast);
+        assert_eq!(parse_title_affinity(Some("fast")), TitleAffinity::Fast);
+        assert_eq!(parse_title_affinity(Some("free")), TitleAffinity::Free);
+        assert_eq!(parse_title_affinity(Some("keep")), TitleAffinity::Keep);
+        assert_eq!(
+            parse_title_affinity(Some("physical")),
+            TitleAffinity::Physical
+        );
+        assert_eq!(
+            parse_title_affinity(Some(" physical ")),
+            TitleAffinity::Physical
+        );
+        assert_eq!(parse_title_affinity(Some("unknown")), TitleAffinity::Fast);
+    }
+
+    #[test]
+    fn physical_affinity_spreads_hybrid_ht_over_distinct_p_cores_then_siblings_then_e_cores() {
+        // 8 P-cores (HT, 16 LPs, class 1) + 16 E-cores (class 0) = 32 LPs,
+        // supplied out of order to prove stable numeric ordering within rank.
+        let mut scrambled = hybrid_ht_topology(8, 16, 1);
+        scrambled.reverse();
+        let full_mask = (1usize << 32) - 1;
+        let plan = plan_physical_order(&scrambled, Some(full_mask), false).expect("8P+16E plan");
+        assert_eq!(plan.restricted_mask, None);
+        assert_eq!(plan.order[..8], [0, 2, 4, 6, 8, 10, 12, 14]);
+        let spread = plan_physical_order(&scrambled, Some(full_mask), true).unwrap();
+        assert_eq!(&spread.order[..8], &plan.order[..8]);
+        assert_eq!(&spread.order[8..24], &(16..32).collect::<Vec<_>>()[..]);
+        assert_eq!(&spread.order[24..], &[1, 3, 5, 7, 9, 11, 13, 15]);
+        assert_eq!(remap_mask_physical(full_mask, &spread), full_mask);
+        assert_eq!(plan.order[8..16], [1, 3, 5, 7, 9, 11, 13, 15]);
+        assert_eq!(
+            plan.order[16..],
+            [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+        );
+        // Console 0-7 land on all eight distinct physical P-cores, console 13 on a P-sibling.
+        assert_eq!(remap_mask_physical(0xFF, &plan), 0x5555);
+        assert_eq!(remap_mask_physical(1 << 13, &plan), 1 << 11);
+        assert_eq!(remap_mask_physical(full_mask, &plan), full_mask);
+
+        // Fewer than eight physical P-cores (6P HT with strided CoreIndex + 8E):
+        // first 6 slots hit distinct P-cores, slots 6-7 fall back deterministically to P-siblings.
+        let six_p = hybrid_ht_topology(6, 8, 2);
+        let plan6 = plan_physical_order(&six_p, Some((1usize << 20) - 1), false).expect("6P+8E plan");
+        assert_eq!(plan6.order[..6], [0, 2, 4, 6, 8, 10]);
+        assert_eq!(plan6.order[6..12], [1, 3, 5, 7, 9, 11]);
+        assert_eq!(plan6.order[12..], [12, 13, 14, 15, 16, 17, 18, 19]);
+        assert_eq!(remap_mask_physical(0xFF, &plan6), 0x055F);
+
+        // Very few physical P-cores (2P HT + 8E): distinct P-cores, then siblings, then E-cores.
+        let two_p = hybrid_ht_topology(2, 8, 1);
+        let plan2 = plan_physical_order(&two_p, None, false).expect("2P+8E plan");
+        assert_eq!(plan2.order, [0, 2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(remap_mask_physical(0b11, &plan2), 0b0101);
+        assert_eq!(remap_mask_physical(0xFF, &plan2), 0xFF);
+
+        // Non-contiguous non-HT hybrid (8 fast cores at 0, 1, 6-9, 18, 19 + 12 slow cores).
+        let fast = [0u8, 1, 6, 7, 8, 9, 18, 19];
+        let non_ht: Vec<(u8, u8, u8)> = (0..20u8)
+            .map(|p| (p, u8::from(fast.contains(&p)), p))
+            .collect();
+        let plan_non_ht = plan_physical_order(&non_ht, None, false).expect("non-HT hybrid");
+        assert_eq!(plan_non_ht.order[..8], fast);
+
+        // Three-tier hybrid (class 2 HT + class 1 + class 0).
+        let three_tier = [
+            (0, 2, 0),
+            (1, 2, 0),
+            (2, 2, 1),
+            (3, 2, 1),
+            (4, 1, 2),
+            (5, 1, 3),
+            (6, 0, 4),
+            (7, 0, 5),
+        ];
+        let plan3 = plan_physical_order(&three_tier, None, false).expect("3-tier hybrid");
+        assert_eq!(plan3.order, [0, 2, 1, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn physical_affinity_respects_restricted_process_mask_nonzero_group_and_unknown_topology() {
+        let topo = hybrid_ht_topology(8, 16, 1);
+        // Sparse restricted mask: only sibling LP 3 of P-core 1, both LPs of P-cores 2-3,
+        // and two E-cores (20, 25).
+        let restricted =
+            (1usize << 3) | (1usize << 4) | (1usize << 5) | (1usize << 6) | (1usize << 7) | (1usize << 20) | (1usize << 25);
+        let plan = plan_physical_order(&topo, Some(restricted), false).expect("sparse restricted plan");
+        assert_eq!(plan.restricted_mask, Some(restricted));
+        // LP 3 becomes rank 0 on P-core 1 because LP 2 is excluded; allowed P-cores precede
+        // their allowed siblings, followed by allowed E-cores.
+        assert_eq!(plan.order, [3, 4, 6, 5, 7, 20, 25]);
+        assert_eq!(
+            remap_mask_physical(0b111, &plan),
+            (1usize << 3) | (1usize << 4) | (1usize << 6)
+        );
+        for mask in [0x1usize, 0x7, 0x1F, 0xFF, 0xFFFF] {
+            let mapped = remap_group_affinity(0, mask, TitleAffinity::Physical, None, Some(&plan))
+                .expect("non-empty subset inside restricted mask");
+            assert_eq!(mapped & !restricted, 0, "mask {mask:#x} leaked outside {restricted:#x}");
+        }
+        // A disallowed bit past `plan.order` falls back to `None` rather than overriding the mask.
+        assert_eq!(
+            remap_group_affinity(0, 1 << 13, TitleAffinity::Physical, None, Some(&plan)),
+            None
+        );
+        // An already-allowed bit past `plan.order` is preserved.
+        assert_eq!(
+            remap_group_affinity(0, 1 << 25, TitleAffinity::Physical, None, Some(&plan)),
+            Some(1 << 25)
+        );
+
+        // Zero or disjoint restricted masks decline cleanly.
+        assert_eq!(plan_physical_order(&topo, Some(0), false), None);
+        assert_eq!(plan_physical_order(&topo, Some(1usize << 40), false), None);
+
+        // Non-zero processor groups and unknown/empty topology stay untouched.
+        let full = plan_physical_order(&topo, None, false).unwrap();
+        let fast_pairs: Vec<(u8, u8)> = topo.iter().map(|&(lp, c, _)| (lp, c)).collect();
+        let fast = order_fast_first(&fast_pairs);
+        assert_eq!(
+            remap_group_affinity(1, 0xFF, TitleAffinity::Physical, None, Some(&full)),
+            None
+        );
+        assert_eq!(
+            remap_group_affinity(1, 0xFF, TitleAffinity::Fast, Some(&fast), None),
+            None
+        );
+        assert_eq!(plan_physical_order(&[], None, false), None);
+        assert_eq!(
+            remap_group_affinity(0, 0xFF, TitleAffinity::Physical, None, None),
+            None
+        );
+        assert_eq!(
+            remap_group_affinity(0, 0xFF, TitleAffinity::Fast, None, None),
+            None
+        );
+        assert_eq!(
+            remap_group_affinity(0, 0xFF, TitleAffinity::Keep, Some(&fast), Some(&full)),
+            None
+        );
+        assert_eq!(
+            remap_group_affinity(0, 0xFF, TitleAffinity::Free, Some(&fast), Some(&full)),
+            None
+        );
+        // On an unrestricted system, bits past the host's processors keep their bit positions.
+        assert_eq!(
+            remap_group_affinity(0, 1 << 40, TitleAffinity::Physical, None, Some(&full)),
+            Some(1 << 40)
+        );
+    }
+
+    #[test]
+    fn uniform_topology_keeps_default_fast_unchanged_and_spreads_only_when_physical_enabled() {
+        // Uniform 8C/16T SMT chip (all class 0): default `fast` keeps host order unchanged;
+        // explicit `physical` spreads console 0-7 across distinct physical cores first.
+        let uniform_smt: Vec<(u8, u8, u8)> = (0..16u8).map(|lp| (lp, 0, lp / 2)).collect();
+        let fast_pairs: Vec<(u8, u8)> = uniform_smt.iter().map(|&(lp, c, _)| (lp, c)).collect();
+        let fast = order_fast_first(&fast_pairs);
+        assert_eq!(
+            fast,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
+        assert_eq!(
+            remap_group_affinity(0, 0xFF, TitleAffinity::Fast, Some(&fast), None),
+            Some(0xFF)
+        );
+        let phys = plan_physical_order(&uniform_smt, Some(0xFFFF), false).expect("uniform SMT plan");
+        assert_eq!(
+            phys.order,
+            [0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15]
+        );
+        assert_eq!(
+            remap_group_affinity(0, 0xFF, TitleAffinity::Physical, None, Some(&phys)),
+            Some(0x5555)
+        );
+
+        // Uniform 8C/8T non-SMT chip: both `fast` and `physical` preserve host order.
+        let uniform_non_smt: Vec<(u8, u8, u8)> = (0..8u8).map(|lp| (lp, 0, lp)).collect();
+        let phys_non_smt = plan_physical_order(&uniform_non_smt, Some(0xFF), false).expect("uniform non-SMT");
+        assert_eq!(phys_non_smt.order, [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(
+            remap_group_affinity(0, 0xFF, TitleAffinity::Physical, None, Some(&phys_non_smt)),
+            Some(0xFF)
+        );
     }
 
     /// A title image the host loader never saw is found by an address in it.

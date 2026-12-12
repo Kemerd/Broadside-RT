@@ -5154,6 +5154,24 @@ impl<'a> Lower<'a> {
     /// exchange theirs, which needs every lane there.
     fn scc_some(&mut self, scc: Value) -> Result<V, Why> {
         let &m = self.x.st.scc_some.get(&scc).ok_or(LANE_MASK)?;
+        // A full-exec comparison of scalar inputs gives every participating
+        // pixel the same bit. Its nonempty mask test is exactly that bit;
+        // no host-wave ballot or assumption about the number of lanes.
+        static UNIFORM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.x.native.stage == HwStage::Ps && self.partial_active.is_none()
+            && *UNIFORM.get_or_init(|| std::env::var_os("VICTORY_UNIFORM_MASK_SCC").is_some_and(|v| v == "1"))
+            && let Some((Atom::Lane(v), Bool::FALSE, Bool::TRUE)) = self.x.st.bools.node(m)
+            && let Some(&block) = self.def_block.get(&v)
+            && self.def_block.get(&scc) == Some(&block)
+            && let Some((i, cmp)) = self.x.p.blocks[block].insts.iter().enumerate()
+                .find(|(_, inst)| inst.writes.iter().any(|&(_, value)| value == v))
+            && cmp.name() == "v_cmp_lt_f32" && self.x.st.guards[block][i].is_none()
+            && matches!(&cmp.fields, Fields::Valu(op) if op.dpp.is_none() && op.src.iter().all(|x| matches!(x,
+                Operand::Scalar { code: 0..=105, .. } | Operand::Const(128..=248) | Operand::Literal(_))))
+            && let Some(&bit) = self.lane_bits.get(&v)
+        {
+            return Ok(bit);
+        }
         // (not for a console wave cut into host waves that do not exchange)
         if !self.console_lanes || self.local || self.exchange.is_none() && self.halves.is_some() {
             return Err(LANE_MASK);
@@ -11974,10 +11992,15 @@ impl<'a> Lower<'a> {
     /// interpolation with computed barycentrics, or P10 or P20): then its
     /// element is declared constant and read with `attributeAtVertex`.
     fn per_vertex(&self, row: u8) -> bool {
+        // A flat P0 read and an interpolated read of the same row need one
+        // constant signature element. Reconstruct the smooth read from its
+        // vertices using the original interpolation mode's barycentrics.
+        static MIXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let mixed = *MIXED.get_or_init(|| std::env::var_os("VICTORY_MIXED_INTERP").is_some_and(|v| v == "1"));
         self.x.io.interps.iter().any(|(_, i)| match *i {
             Interp::Weighted { attribute } => attribute.row == row,
             Interp::Vertex { attribute, vertex } => {
-                attribute.row == row && vertex != 2 && self.interpolated(row)
+                attribute.row == row && (vertex != 2 || mixed) && self.interpolated(row)
             }
             Interp::Interpolated { .. } => false,
         })
