@@ -1,4 +1,6 @@
-# Broadside-RT
+# Broadside-RT, no longer maintained
+
+Unfortunately I do not have the time to continue this project. Thank you for all of the support thus far, please feel free to fork and use this work.
 
 > **A developer tool.** Broadside-RT is for developers who want to run and test Xbox Series builds they built or
 > dumped themselves, on their own PC. **No game files are included**: no game code, assets, keys or dumps, and none
